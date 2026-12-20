@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/__tests__/interlock.test.ts","./src/components/studioviewport.tsx","./src/engine/export3mf.ts","./src/engine/geometry.ts","./src/engine/materials.ts"],"version":"5.9.3"}

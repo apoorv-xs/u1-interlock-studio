@@ -1,0 +1,245 @@
+import { useEffect, useRef } from 'react'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import type { GeneratedAssembly, SplitAxis } from '../engine/geometry'
+import type { ToolheadSlot } from '../engine/materials'
+import { MATERIALS } from '../engine/materials'
+
+interface StudioViewportProps {
+  assembly: GeneratedAssembly | null
+  toolheads: ToolheadSlot[]
+  splitAxis: SplitAxis
+  explodeFactor: number // 0 to 1
+  clipPosition: number // 0 to 1 (1 = fully visible)
+  wireframe: boolean
+  xray: boolean
+}
+
+export function StudioViewport({
+  assembly,
+  toolheads,
+  splitAxis,
+  explodeFactor,
+  clipPosition,
+  wireframe,
+  xray,
+}: StudioViewportProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const sceneRef = useRef<THREE.Scene | null>(null)
+  const groupRef = useRef<THREE.Group | null>(null)
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
+  const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(0, 0, -1), 1000))
+  const meshesRef = useRef<Array<{ id: string; toolheadId: number; mesh: THREE.Mesh }>>([])
+
+  // 1. Initialize Three.js Studio Scene once
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color('#12161c')
+    scene.fog = new THREE.FogExp2('#12161c', 0.0022)
+    sceneRef.current = scene
+
+    const camera = new THREE.PerspectiveCamera(
+      36,
+      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
+      0.5,
+      1200
+    )
+    camera.position.set(78, 56, 86)
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.setSize(container.clientWidth, container.clientHeight)
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.08
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.localClippingEnabled = true
+    rendererRef.current = renderer
+    container.appendChild(renderer.domElement)
+
+    const controls = new OrbitControls(camera, renderer.domElement)
+    controls.enableDamping = true
+    controls.dampingFactor = 0.06
+    controls.target.set(0, 10, 0)
+    controls.minDistance = 28
+    controls.maxDistance = 320
+    controls.maxPolarAngle = Math.PI * 0.49
+    controls.update()
+
+    // Balanced industrial studio lighting (warm key + cool rim + gentle fill)
+    const hemi = new THREE.HemisphereLight('#c8d4e0', '#181c22', 0.24)
+    scene.add(hemi)
+
+    const key = new THREE.DirectionalLight('#ffe4c4', 2.25)
+    key.position.set(85, 120, 75)
+    key.castShadow = true
+    key.shadow.mapSize.set(1024, 1024)
+    key.shadow.camera.near = 10
+    key.shadow.camera.far = 320
+    const d = 110
+    key.shadow.camera.left = -d
+    key.shadow.camera.right = d
+    key.shadow.camera.top = d
+    key.shadow.camera.bottom = -d
+    key.shadow.bias = -0.0005
+    key.shadow.normalBias = 0.08
+    scene.add(key)
+
+    const rim = new THREE.DirectionalLight('#8ec5db', 0.9)
+    rim.position.set(-90, 58, -80)
+    scene.add(rim)
+
+    // Snapmaker U1 270x270 mm reference build plate grid
+    const plateGeo = new THREE.PlaneGeometry(270, 270)
+    plateGeo.rotateX(-Math.PI / 2)
+    const plateMat = new THREE.MeshStandardMaterial({
+      color: '#181d25',
+      roughness: 0.82,
+      metalness: 0.14,
+    })
+    const plate = new THREE.Mesh(plateGeo, plateMat)
+    plate.position.y = -0.15
+    plate.receiveShadow = true
+    scene.add(plate)
+
+    const grid = new THREE.GridHelper(270, 27, '#344150', '#202833')
+    grid.position.y = -0.05
+    scene.add(grid)
+
+    const borderPts = [
+      new THREE.Vector3(-135, 0, -135),
+      new THREE.Vector3(135, 0, -135),
+      new THREE.Vector3(135, 0, 135),
+      new THREE.Vector3(-135, 0, 135),
+      new THREE.Vector3(-135, 0, -135),
+    ]
+    const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPts)
+    const borderMat = new THREE.LineBasicMaterial({ color: '#47596d', transparent: true, opacity: 0.65 })
+    const borderLine = new THREE.Line(borderGeo, borderMat)
+    scene.add(borderLine)
+
+    const group = new THREE.Group()
+    scene.add(group)
+    groupRef.current = group
+
+    let rafId = 0
+    const renderLoop = () => {
+      rafId = requestAnimationFrame(renderLoop)
+      controls.update()
+      renderer.render(scene, camera)
+    }
+    renderLoop()
+
+    const handleResize = () => {
+      if (!container) return
+      const w = Math.max(1, container.clientWidth)
+      const h = Math.max(1, container.clientHeight)
+      camera.aspect = w / h
+      camera.updateProjectionMatrix()
+      renderer.setSize(w, h)
+    }
+    const ro = new ResizeObserver(handleResize)
+    ro.observe(container)
+
+    return () => {
+      cancelAnimationFrame(rafId)
+      ro.disconnect()
+      controls.dispose()
+      plateGeo.dispose()
+      plateMat.dispose()
+      borderGeo.dispose()
+      borderMat.dispose()
+      grid.geometry.dispose()
+      if (Array.isArray(grid.material)) {
+        grid.material.forEach((m) => m.dispose())
+      } else {
+        grid.material.dispose()
+      }
+      renderer.dispose()
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement)
+      }
+      sceneRef.current = null
+      groupRef.current = null
+      rendererRef.current = null
+    }
+  }, [])
+
+  // 2. Rebuild mesh instances when assembly changes
+  useEffect(() => {
+    const group = groupRef.current
+    if (!group) return
+
+    // Dispose previous materials cleanly (geometries owned by App state lifecycle)
+    for (const entry of meshesRef.current) {
+      group.remove(entry.mesh)
+      if (Array.isArray(entry.mesh.material)) {
+        entry.mesh.material.forEach((m) => m.dispose())
+      } else {
+        entry.mesh.material.dispose()
+      }
+    }
+    meshesRef.current = []
+
+    if (!assembly) return
+
+    for (const body of assembly.bodies) {
+      const slot = toolheads.find((t) => t.id === body.toolheadId) ?? toolheads[0]
+      const matSpec = slot ? MATERIALS[slot.material] : MATERIALS.PLA
+      const color = slot ? slot.colorHex : matSpec.colorHex
+
+      const mat = new THREE.MeshStandardMaterial({
+        color,
+        roughness: matSpec.roughness,
+        metalness: matSpec.metalness,
+        clippingPlanes: [clipPlaneRef.current],
+        clipShadows: true,
+        side: THREE.DoubleSide,
+        wireframe,
+        transparent: xray,
+        opacity: xray ? 0.52 : 1.0,
+      })
+
+      const mesh = new THREE.Mesh(body.geometry, mat)
+      mesh.castShadow = !xray
+      mesh.receiveShadow = true
+      group.add(mesh)
+      meshesRef.current.push({ id: body.id, toolheadId: body.toolheadId, mesh })
+    }
+  }, [assembly, toolheads, wireframe, xray])
+
+  // 3. Apply live Exploded View + Cross-Section Clipping Plane
+  useEffect(() => {
+    const expDist = explodeFactor * 26
+    for (const entry of meshesRef.current) {
+      let sign = 0
+      if (entry.id === 'body-a') sign = -1
+      else if (entry.id === 'body-b') sign = 1
+      else sign = 0
+
+      if (splitAxis === 'X') {
+        entry.mesh.position.set(sign * expDist, entry.id === 'body-c' ? explodeFactor * 14 : 0, 0)
+      } else if (splitAxis === 'Z') {
+        entry.mesh.position.set(0, entry.id === 'body-c' ? explodeFactor * 14 : 0, sign * expDist)
+      } else {
+        entry.mesh.position.set(0, sign > 0 ? expDist : entry.id === 'body-c' ? expDist * 0.5 : 0, 0)
+      }
+    }
+
+    // Clipping plane sweeps across Z (front-to-back) to reveal internal dovetail/anchor teeth
+    const constant = clipPosition >= 0.99 ? 1000 : -24 + clipPosition * 48
+    clipPlaneRef.current.constant = constant
+  }, [explodeFactor, clipPosition, splitAxis, assembly])
+
+  return (
+    <div
+      ref={containerRef}
+      className="viewport-canvas-wrap"
+      aria-label="Interactive 3D Interlock Preview Viewport"
+    />
+  )
+}
