@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { Download, Layers, Upload, Wrench, CheckCircle2, Eye, Box } from 'lucide-react'
 import { StudioViewport } from './components/StudioViewport'
+import { ErrorBoundary } from './components/ErrorBoundary'
+import { ViewportFallback2D } from './components/ViewportFallback2D'
 import {
   disposeAssembly,
   generateInterlockAssembly,
@@ -305,15 +307,28 @@ export default function App() {
             </div>
           </div>
 
-          <StudioViewport
-            assembly={assembly}
-            toolheads={toolheads}
-            splitAxis={params.splitAxis}
-            explodeFactor={explodeFactor}
-            clipPosition={clipPosition}
-            wireframe={wireframe}
-            xray={xray}
-          />
+          <ErrorBoundary
+            fallback={(err) => (
+              <ViewportFallback2D
+                assembly={assembly}
+                toolheads={toolheads}
+                params={params}
+                explodeFactor={explodeFactor}
+                reason={err?.message}
+              />
+            )}
+          >
+            <StudioViewport
+              assembly={assembly}
+              toolheads={toolheads}
+              params={params}
+              splitAxis={params.splitAxis}
+              explodeFactor={explodeFactor}
+              clipPosition={clipPosition}
+              wireframe={wireframe}
+              xray={xray}
+            />
+          </ErrorBoundary>
 
           <div className="viewport-hud-bottom">
             <div className="hud-slider">

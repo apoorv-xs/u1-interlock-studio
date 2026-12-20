@@ -1,13 +1,15 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { GeneratedAssembly, SplitAxis } from '../engine/geometry'
+import type { GeneratedAssembly, InterlockParams, SplitAxis } from '../engine/geometry'
 import type { ToolheadSlot } from '../engine/materials'
 import { MATERIALS } from '../engine/materials'
+import { ViewportFallback2D } from './ViewportFallback2D'
 
 interface StudioViewportProps {
   assembly: GeneratedAssembly | null
   toolheads: ToolheadSlot[]
+  params: InterlockParams
   splitAxis: SplitAxis
   explodeFactor: number // 0 to 1
   clipPosition: number // 0 to 1 (1 = fully visible)
@@ -15,9 +17,33 @@ interface StudioViewportProps {
   xray: boolean
 }
 
+function createSafeRenderer(): THREE.WebGLRenderer | null {
+  try {
+    const testCanvas = document.createElement('canvas')
+    const gl = testCanvas.getContext('webgl2') || testCanvas.getContext('webgl')
+    if (!gl) return null
+  } catch {
+    return null
+  }
+
+  const attempts: THREE.WebGLRendererParameters[] = [
+    { antialias: true, powerPreference: 'high-performance' },
+    { antialias: false, failIfMajorPerformanceCaveat: false },
+  ]
+  for (const opts of attempts) {
+    try {
+      return new THREE.WebGLRenderer(opts)
+    } catch {
+      // Try next fallback configuration
+    }
+  }
+  return null
+}
+
 export function StudioViewport({
   assembly,
   toolheads,
+  params,
   splitAxis,
   explodeFactor,
   clipPosition,
@@ -30,11 +56,18 @@ export function StudioViewport({
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(0, 0, -1), 1000))
   const meshesRef = useRef<Array<{ id: string; toolheadId: number; mesh: THREE.Mesh }>>([])
+  const [webglUnavailable, setWebglUnavailable] = useState(false)
 
   // 1. Initialize Three.js Studio Scene once
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
+
+    const renderer = createSafeRenderer()
+    if (!renderer) {
+      setWebglUnavailable(true)
+      return
+    }
 
     const scene = new THREE.Scene()
     scene.background = new THREE.Color('#12161c')
@@ -49,7 +82,6 @@ export function StudioViewport({
     )
     camera.position.set(78, 56, 86)
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     renderer.setSize(container.clientWidth, container.clientHeight)
     renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -234,6 +266,17 @@ export function StudioViewport({
     const constant = clipPosition >= 0.99 ? 1000 : -24 + clipPosition * 48
     clipPlaneRef.current.constant = constant
   }, [explodeFactor, clipPosition, splitAxis, assembly])
+
+  if (webglUnavailable) {
+    return (
+      <ViewportFallback2D
+        assembly={assembly}
+        toolheads={toolheads}
+        params={params}
+        explodeFactor={explodeFactor}
+      />
+    )
+  }
 
   return (
     <div
