@@ -433,7 +433,7 @@ select {
 
 .toast {
   position: fixed;
-  bottom: 72px;
+  bottom: 98px;
   left: 50%;
   transform: translateX(-50%);
   background: #1d2530;

@@ -246,7 +246,7 @@ export function StudioViewport({
 
   // 3. Apply live Exploded View + Cross-Section Clipping Plane
   useEffect(() => {
-    const expDist = explodeFactor * 26
+    const expDist = explodeFactor * Math.max(18, params.interlockDepthMm * 2.8)
     for (const entry of meshesRef.current) {
       let sign = 0
       if (entry.id === 'body-a') sign = -1
@@ -254,18 +254,18 @@ export function StudioViewport({
       else sign = 0
 
       if (splitAxis === 'X') {
-        entry.mesh.position.set(sign * expDist, entry.id === 'body-c' ? explodeFactor * 14 : 0, 0)
+        entry.mesh.position.set(sign * expDist, entry.id === 'body-c' ? explodeFactor * 22 : 0, 0)
       } else if (splitAxis === 'Z') {
-        entry.mesh.position.set(0, entry.id === 'body-c' ? explodeFactor * 14 : 0, sign * expDist)
+        entry.mesh.position.set(0, entry.id === 'body-c' ? explodeFactor * 22 : 0, sign * expDist)
       } else {
-        entry.mesh.position.set(0, sign > 0 ? expDist : entry.id === 'body-c' ? expDist * 0.5 : 0, 0)
+        entry.mesh.position.set(entry.id === 'body-c' ? explodeFactor * 24 : 0, sign > 0 ? expDist : 0, 0)
       }
     }
 
     // Clipping plane sweeps across Z (front-to-back) to reveal internal dovetail/anchor teeth
     const constant = clipPosition >= 0.99 ? 1000 : -24 + clipPosition * 48
     clipPlaneRef.current.constant = constant
-  }, [explodeFactor, clipPosition, splitAxis, assembly])
+  }, [explodeFactor, clipPosition, splitAxis, assembly, params.interlockDepthMm])
 
   if (webglUnavailable) {
     return (
