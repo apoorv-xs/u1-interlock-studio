@@ -244,33 +244,41 @@ export function StudioViewport({
     }
   }, [assembly, toolheads, wireframe, xray])
 
-  // 3. Apply live Exploded View + Cross-Section Clipping Plane
+  // 3. Apply live Exploded View along the TRUE non-locking extrusion axis (zero wall clipping!)
+  // Note: Three.js is Y-up (print-bed Z = Three.js Y).
+  // - Split X or Z -> extrusion/slide axis is Three.js +Y (vertical lift out of pockets)
+  // - Split Y      -> rotateZ(90°) puts extrusion axis on Three.js X (horizontal slide out of pockets)
   useEffect(() => {
-    const bridgeHalf = params.interlockType === 'bridge' ? 2.6 : 0
-    const expDist = explodeFactor * Math.max(24, (bridgeHalf + params.interlockDepthMm) * 2.9 + 8)
-    for (const entry of meshesRef.current) {
-      let sign = 0
-      if (entry.id === 'body-a') sign = -1
-      else if (entry.id === 'body-b') sign = 1
-      else sign = 0
+    const heightMm = assembly?.stats.heightMm ?? 24
+    const widthMm = assembly?.stats.widthMm ?? 24
+    // Scale so 40% Exploded View clears the full extrusion height (~1.05x) cleanly
+    const liftY = explodeFactor * Math.max(heightMm * 2.6, 32)
+    const slideX = explodeFactor * Math.max(widthMm * 2.6, 32)
+    const isBridgeThreeBody = params.interlockType === 'bridge' && meshesRef.current.length === 3
 
-      if (splitAxis === 'X') {
-        entry.mesh.position.set(sign * expDist, 0, 0)
-      } else if (splitAxis === 'Z') {
-        entry.mesh.position.set(0, 0, sign * expDist)
+    for (const entry of meshesRef.current) {
+      let shouldSlide = false
+      if (isBridgeThreeBody) {
+        // Bridge mode (T1, T3, T2): keep T1 & T2 anchored on plate; slide T3 cleanly out of both pockets
+        shouldSlide = entry.id === 'body-c'
       } else {
-        entry.mesh.position.set(0, sign > 0 ? expDist * 1.15 : 0, 0)
+        // Dovetail / T-Anchor (2 bodies): keep T1 anchored; slide T2 cleanly along the extrusion axis
+        shouldSlide = entry.id === 'body-b'
       }
-      // Subtle lift for Hinge Lock_Spine_T3 only so it pops visibly out of its pocket
-      if (entry.id === 'body-c' && params.model === 'hinge') {
-        entry.mesh.position.y += explodeFactor * 16
+
+      if (!shouldSlide) {
+        entry.mesh.position.set(0, 0, 0)
+      } else if (splitAxis === 'Y') {
+        entry.mesh.position.set(slideX, 0, 0)
+      } else {
+        entry.mesh.position.set(0, liftY, 0)
       }
     }
 
     // Clipping plane sweeps across Z (front-to-back) to reveal internal dovetail/anchor teeth
     const constant = clipPosition >= 0.99 ? 1000 : -24 + clipPosition * 48
     clipPlaneRef.current.constant = constant
-  }, [explodeFactor, clipPosition, splitAxis, assembly, params.interlockDepthMm, params.interlockType, params.model])
+  }, [explodeFactor, clipPosition, splitAxis, assembly, params.interlockType])
 
   if (webglUnavailable) {
     return (

@@ -333,7 +333,12 @@ export default function App() {
           <div className="viewport-hud-bottom">
             <div className="hud-slider">
               <div className="field-row">
-                <span>Exploded View</span>
+                <span style={{ whiteSpace: 'nowrap' }}>
+                  Exploded View{' '}
+                  <span style={{ opacity: 0.72, fontSize: '10.5px' }}>
+                    · Co-printed in-place · Locked on {params.splitAxis}
+                  </span>
+                </span>
                 <span className="field-val">{Math.round(explodeFactor * 100)}%</span>
               </div>
               <input
