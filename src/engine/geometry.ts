@@ -49,9 +49,6 @@ export interface HingePocketSpec {
   splitX: number
 }
 
-/**
- * Compute safe seam & depth limits so teeth never clip right edges or mounting holes.
- */
 function computeSeamMetrics(width: number, depth: number, params: InterlockParams) {
   const halfW = width / 2
   const halfD = depth / 2
@@ -66,14 +63,64 @@ function computeSeamMetrics(width: number, depth: number, params: InterlockParam
 }
 
 /**
- * Builds two strictly disjoint 2D closed contours (shapeA on left, shapeB on right)
- * with zero bevel inflation so `clearanceMm` is mathematically exact at every seam edge.
- *
- * For `hinge`: carves a centered rectangular pocket [splitX - pinHalfW - clear, splitX + pinHalfW + clear]
- * x [-pinHalfD - clear, +pinHalfD + clear] out of BOTH shapeA and shapeB so Lock_Spine_T3 fits
- * cleanly inside with exact `clearanceMm` clearance on all 4 sides and zero volume overlap.
+ * Computes tooth center-Y positions & safe widths guaranteeing crisp flare
+ * (true 16.5 deg trapezoidal dovetails) and strictly positive wall clearance.
  */
-function buildInterlockShapes2D(
+function computeToothLayout(
+  depth: number,
+  params: InterlockParams,
+  clear: number,
+  rawDepth: number,
+  hingePocket: HingePocketSpec | null
+) {
+  const count = Math.max(1, Math.min(7, Math.round(params.interlockCount)))
+  const marginD = Math.max(2.2, depth * 0.08)
+  const toothCenters: number[] = []
+  let slotPitch = Math.max(4, (depth - marginD * 2) / count)
+
+  if (hingePocket) {
+    const pocketClearY = hingePocket.halfD + clear + 1.4
+    const bandTopMax = depth / 2 - marginD
+    const bandHeight = Math.max(2.4, bandTopMax - pocketClearY)
+    const perSide = Math.max(1, Math.floor(count / 2))
+    slotPitch = bandHeight / perSide
+    for (let i = 0; i < perSide; i++) toothCenters.push(-bandTopMax + slotPitch * (i + 0.5))
+    for (let i = 0; i < perSide; i++) toothCenters.push(pocketClearY + slotPitch * (i + 0.5))
+  } else {
+    const usableD = Math.max(4, depth - marginD * 2)
+    slotPitch = usableD / count
+    for (let i = 0; i < count; i++) toothCenters.push(-depth / 2 + marginD + slotPitch * (i + 0.5))
+  }
+
+  // Reserve room for cavity clearance and wall thickness between adjacent teeth
+  const maxAllowedHead = Math.max(1.8, slotPitch - clear * 2 - 0.9)
+
+  // True 16.5-degree flared dovetail (~1.4x-1.6x tipWidth vs neckWidth)
+  const flarePerSide = rawDepth * Math.tan((16.5 * Math.PI) / 180)
+  let neckW: number
+  let headW: number
+  if (params.interlockType === 'dovetail') {
+    headW = Math.min(maxAllowedHead, Math.max(2.6, slotPitch * 0.78))
+    const targetNeck = Math.min(headW / 1.48, headW - flarePerSide * 1.15)
+    neckW = Math.max(1.2, Math.min(headW * 0.70, targetNeck))
+    // Keep crisp visible pull-apart flare even on shallow depths
+    if (headW / neckW < 1.38) {
+      neckW = Math.max(1.1, headW / 1.45)
+    }
+  } else {
+    neckW = Math.min(slotPitch * 0.36, maxAllowedHead * 0.56, Math.max(1.2, slotPitch * 0.30))
+    headW = Math.min(maxAllowedHead, Math.max(neckW * 1.55, neckW + 1.0))
+  }
+
+  return { toothCenters, neckW, headW, marginD }
+}
+
+/**
+ * Generates a strictly disjoint 2-body (T1 + T2) or 3-body (T1 + T3 + T2, Bridge only)
+ * set of closed 2D extruded shapes with bevelEnabled = false so nominal bounding boxes
+ * and `clearanceMm` gaps are mathematically exact down to 0.01 mm.
+ */
+function buildStandardInterlockShapes(
   width: number,
   depth: number,
   params: InterlockParams
@@ -82,57 +129,19 @@ function buildInterlockShapes2D(
   const splitA = splitX - clear / 2
   const splitB = splitX + clear / 2
 
-  const isHinge = params.model === 'hinge'
-  const pinHalfW = 2.2
-  const pinHalfD = Math.max(4.0, Math.min(depth * 0.16, 6.2))
-  const hingePocket: HingePocketSpec | null = isHinge
-    ? { halfW: pinHalfW, halfD: pinHalfD, splitX }
+  // Hinge pocket (T3 Lock_Spine_T3) is created EXCLUSIVELY in Bridge mode
+  const useHingePocket = params.model === 'hinge' && params.interlockType === 'bridge'
+  const hingePocket: HingePocketSpec | null = useHingePocket
+    ? { halfW: 2.2, halfD: Math.max(4.0, Math.min(depth * 0.16, 6.2)), splitX }
     : null
 
-  const count = Math.max(1, Math.min(7, Math.round(params.interlockCount)))
-  const marginD = Math.max(2.6, depth * 0.12)
   const edgeOffset = params.model === 'handle' ? 3.2 : params.model === 'hinge' ? 2.0 : 1.6
+  const { toothCenters, neckW, headW } = computeToothLayout(depth, params, clear, rawDepth, hingePocket)
 
-  // Build tooth center-Y positions that respect the hinge center pocket cleanly
-  const toothCenters: number[] = []
-  let slotPitch = Math.max(4, (depth - marginD * 2) / count)
-  if (isHinge && hingePocket) {
-    const pocketClearY = hingePocket.halfD + clear + 1.4
-    // Allocate teeth cleanly in upper & lower bands outside the central T3 pocket
-    const bandTopMax = halfD - marginD
-    const bandTopMin = pocketClearY
-    const bandHeight = Math.max(2.4, bandTopMax - bandTopMin)
-    const perSide = Math.max(1, Math.floor(count / 2))
-    const lowerCount = perSide
-    const upperCount = perSide
-    slotPitch = bandHeight / Math.max(1, perSide)
-
-    for (let i = 0; i < lowerCount; i++) {
-      toothCenters.push(-bandTopMax + slotPitch * (i + 0.5))
-    }
-    for (let i = 0; i < upperCount; i++) {
-      toothCenters.push(bandTopMin + slotPitch * (i + 0.5))
-    }
-  } else {
-    const usableD = Math.max(4, depth - marginD * 2)
-    slotPitch = usableD / count
-    for (let i = 0; i < count; i++) {
-      toothCenters.push(-halfD + marginD + slotPitch * (i + 0.5))
-    }
-  }
-
-  // Ensure crisp neck & head proportions strictly inside slotPitch with clearance margin
-  const maxAllowedHead = Math.max(1.4, slotPitch - clear * 2 - 1.2)
-  const neckW = Math.min(slotPitch * 0.36, maxAllowedHead * 0.58, Math.max(1.2, slotPitch * 0.30))
-  const headW = Math.min(maxAllowedHead, Math.max(neckW * 1.45, neckW + 0.8))
-
-  // Emit tooth polygon points along +Y direction (for shapeA we use exact base, for shapeB we offset outward by clear)
   const getToothVerts = (cy: number, isCavity: boolean): Array<[number, number]> => {
     const seamX = isCavity ? splitB : splitA
-    // Clearance between A's tooth and B's cavity wall on left/right/top/bottom
     const nHalf = neckW / 2 + (isCavity ? clear : 0)
     const hHalf = headW / 2 + (isCavity ? clear : 0)
-    // Tooth extends from splitA to splitA + rawDepth; cavity extends from splitB to splitA + rawDepth + clear
     const tipX = splitA + rawDepth + (isCavity ? clear : 0)
 
     if (params.interlockType === 'dovetail') {
@@ -144,7 +153,7 @@ function buildInterlockShapes2D(
       ]
     } else if (params.interlockType === 'mushroom') {
       const len = Math.max(1.2, tipX - seamX)
-      const stemX = seamX + len * 0.52
+      const stemX = seamX + len * 0.50
       return [
         [seamX, cy - nHalf * 0.85],
         [stemX, cy - nHalf * 0.85],
@@ -156,7 +165,6 @@ function buildInterlockShapes2D(
         [seamX, cy + nHalf * 0.85],
       ]
     } else {
-      // Bridge tab (clean stepped rectangular finger tab, uniform clearance on all 3 faces)
       const tabHalf = hHalf * 0.78
       const tabTipX = splitA + rawDepth * 0.82 + (isCavity ? clear : 0)
       return [
@@ -182,7 +190,6 @@ function buildInterlockShapes2D(
     const upper = toothCenters.filter((y) => y >= 0).sort((a, b) => a - b)
 
     if (dir === 1) {
-      // Traverse bottom (-halfD) -> top (+halfD)
       for (const cy of lower) {
         for (const [vx, vy] of getToothVerts(cy, isCavity)) shape.lineTo(vx, vy)
       }
@@ -196,7 +203,6 @@ function buildInterlockShapes2D(
         for (const [vx, vy] of getToothVerts(cy, isCavity)) shape.lineTo(vx, vy)
       }
     } else {
-      // Traverse top (+halfD) -> bottom (-halfD)
       for (let i = upper.length - 1; i >= 0; i--) {
         const cy = upper[i]
         if (cy === undefined) continue
@@ -224,7 +230,6 @@ function buildInterlockShapes2D(
     }
   }
 
-  // Shape A (left body, toolhead 1) — CCW outer contour, ends strictly at x = splitA
   const shapeA = new THREE.Shape()
   shapeA.moveTo(-halfW + edgeOffset, -halfD)
   shapeA.lineTo(splitA, -halfD)
@@ -235,7 +240,6 @@ function buildInterlockShapes2D(
   shapeA.lineTo(-halfW, -halfD + edgeOffset)
   shapeA.quadraticCurveTo(-halfW, -halfD, -halfW + edgeOffset, -halfD)
 
-  // Shape B (right body, toolhead 2) — CCW outer contour, starts strictly at x = splitB
   const shapeB = new THREE.Shape()
   shapeB.moveTo(splitB, -halfD)
   shapeB.lineTo(halfW - edgeOffset, -halfD)
@@ -246,7 +250,6 @@ function buildInterlockShapes2D(
   pushInterlockEdge(shapeB, -1, true)
   shapeB.lineTo(splitB, -halfD)
 
-  // Mounting / tensile holes (only if strictly inside each body well away from seam)
   if (params.model === 'coupon') {
     const holeA = new THREE.Path()
     holeA.absarc(-halfW + 10, 0, 3.2, 0, Math.PI * 2, true)
@@ -271,77 +274,126 @@ function buildInterlockShapes2D(
 }
 
 /**
- * Exact dimensional extrusion: bevelEnabled = false so XY mating seams honor
- * `clearanceMm` exactly with zero outward bevel inflation.
+ * Flush nominal-envelope 3-body Bridge assembly for Dual-Material Handle:
+ * - T1 occupies x <= splitX - coreHalfW - clear (with flared slots cut inward)
+ * - T3 (Bridge_Core_T3) sits strictly centered at splitX spanning EXACTLY depth x height
+ *   (zero outer bulge -> exact 112x30x24 mm nominal envelope!) with left & right locking tabs
+ *   seating inside T1 & T2 pockets with exact `clearanceMm` clearance on every face.
+ * - T2 occupies x >= splitX + coreHalfW + clear (with flared slots cut inward)
  */
+function buildHandleBridgeShapes(
+  width: number,
+  depth: number,
+  params: InterlockParams
+): { shapeA: THREE.Shape; shapeB: THREE.Shape; shapeC: THREE.Shape; bridgeCoreHalfW: number; splitX: number } {
+  const { halfW, halfD, splitX, clear, rawDepth } = computeSeamMetrics(width, depth, params)
+  const coreHalfW = 2.6
+  const tabLen = Math.max(2.0, Math.min(rawDepth * 0.72, 6.2))
+  const edgeOffset = 3.2
+
+  const aSeamX = splitX - coreHalfW - clear
+  const bSeamX = splitX + coreHalfW + clear
+  const cLeftX = splitX - coreHalfW
+  const cRightX = splitX + coreHalfW
+
+  const { toothCenters, neckW, headW } = computeToothLayout(
+    depth,
+    { ...params, interlockType: 'dovetail' },
+    clear,
+    tabLen,
+    null
+  )
+
+  const emitTabsLeft = (shape: THREE.Shape, dir: 1 | -1, isCavity: boolean) => {
+    const seamX = isCavity ? aSeamX : cLeftX
+    const tipX = cLeftX - tabLen - (isCavity ? clear : 0)
+    const nHalf = neckW / 2 + (isCavity ? clear : 0)
+    const hHalf = headW / 2 + (isCavity ? clear : 0)
+
+    const ordered = dir === 1 ? toothCenters : [...toothCenters].reverse()
+    for (const cy of ordered) {
+      if (dir === 1) {
+        shape.lineTo(seamX, cy - nHalf)
+        shape.lineTo(tipX, cy - hHalf)
+        shape.lineTo(tipX, cy + hHalf)
+        shape.lineTo(seamX, cy + nHalf)
+      } else {
+        shape.lineTo(seamX, cy + nHalf)
+        shape.lineTo(tipX, cy + hHalf)
+        shape.lineTo(tipX, cy - hHalf)
+        shape.lineTo(seamX, cy - nHalf)
+      }
+    }
+  }
+
+  const emitTabsRight = (shape: THREE.Shape, dir: 1 | -1, isCavity: boolean) => {
+    const seamX = isCavity ? bSeamX : cRightX
+    const tipX = cRightX + tabLen + (isCavity ? clear : 0)
+    const nHalf = neckW / 2 + (isCavity ? clear : 0)
+    const hHalf = headW / 2 + (isCavity ? clear : 0)
+
+    const ordered = dir === 1 ? toothCenters : [...toothCenters].reverse()
+    for (const cy of ordered) {
+      if (dir === 1) {
+        shape.lineTo(seamX, cy - nHalf)
+        shape.lineTo(tipX, cy - hHalf)
+        shape.lineTo(tipX, cy + hHalf)
+        shape.lineTo(seamX, cy + nHalf)
+      } else {
+        shape.lineTo(seamX, cy + nHalf)
+        shape.lineTo(tipX, cy + hHalf)
+        shape.lineTo(tipX, cy - hHalf)
+        shape.lineTo(seamX, cy - nHalf)
+      }
+    }
+  }
+
+  // Body A (left T1): flush outer edge, carved dovetail pockets along x = aSeamX
+  const shapeA = new THREE.Shape()
+  shapeA.moveTo(-halfW + edgeOffset, -halfD)
+  shapeA.lineTo(aSeamX, -halfD)
+  emitTabsLeft(shapeA, 1, true)
+  shapeA.lineTo(aSeamX, halfD)
+  shapeA.lineTo(-halfW + edgeOffset, halfD)
+  shapeA.quadraticCurveTo(-halfW, halfD, -halfW, halfD - edgeOffset)
+  shapeA.lineTo(-halfW, -halfD + edgeOffset)
+  shapeA.quadraticCurveTo(-halfW, -halfD, -halfW + edgeOffset, -halfD)
+
+  // Body B (right T2): flush outer edge, carved dovetail pockets along x = bSeamX
+  const shapeB = new THREE.Shape()
+  shapeB.moveTo(bSeamX, -halfD)
+  shapeB.lineTo(halfW - edgeOffset, -halfD)
+  shapeB.quadraticCurveTo(halfW, -halfD, halfW, -halfD + edgeOffset)
+  shapeB.lineTo(halfW, halfD - edgeOffset)
+  shapeB.quadraticCurveTo(halfW, halfD, halfW - edgeOffset, halfD)
+  shapeB.lineTo(bSeamX, halfD)
+  emitTabsRight(shapeB, -1, true)
+  shapeB.lineTo(bSeamX, -halfD)
+
+  // Body C (center T3 PETG Bridge): flush nominal depth, double-sided dovetail tabs
+  const shapeC = new THREE.Shape()
+  shapeC.moveTo(cLeftX, -halfD)
+  shapeC.lineTo(cRightX, -halfD)
+  emitTabsRight(shapeC, 1, false)
+  shapeC.lineTo(cRightX, halfD)
+  shapeC.lineTo(cLeftX, halfD)
+  emitTabsLeft(shapeC, -1, false)
+  shapeC.lineTo(cLeftX, -halfD)
+
+  return { shapeA, shapeB, shapeC, bridgeCoreHalfW: coreHalfW, splitX }
+}
+
 function extrudeExactBody(shape: THREE.Shape, heightMm: number): THREE.BufferGeometry {
   const geo = new THREE.ExtrudeGeometry(shape, {
     depth: Math.max(2, heightMm),
     bevelEnabled: false,
     curveSegments: 16,
   })
-  // Rotate from XY extrusion (+Z) to Y-up print bed orientation
   geo.rotateX(-Math.PI / 2)
   geo.computeVertexNormals()
   return geo
 }
 
-/**
- * Builds a hollow external rounded-rectangle collar sleeve wrapping tightly around
- * the handle cross-section (height x depth) with exact `clearanceMm` inner clearance
- * so T3 never penetrates T1 or T2 at any split position or interlock geometry.
- */
-function buildHollowHandleCollar(
-  splitX: number,
-  heightMm: number,
-  depthMm: number,
-  clearanceMm: number
-): THREE.BufferGeometry {
-  const collarThicknessX = 5.4
-  const wallMm = 2.2
-  const innerHalfZ = depthMm / 2 + clearanceMm + 0.08
-  const innerHalfY = heightMm / 2 + clearanceMm + 0.08
-  const outerHalfZ = innerHalfZ + wallMm
-  const outerHalfY = innerHalfY + wallMm
-  const outerR = 3.2
-  const innerR = 1.4
-
-  const roundedRect = (hw: number, hh: number, r: number, isHole: boolean) => {
-    const p = isHole ? new THREE.Path() : new THREE.Shape()
-    p.moveTo(-hw + r, -hh)
-    p.lineTo(hw - r, -hh)
-    p.quadraticCurveTo(hw, -hh, hw, -hh + r)
-    p.lineTo(hw, hh - r)
-    p.quadraticCurveTo(hw, hh, hw - r, hh)
-    p.lineTo(-hw + r, hh)
-    p.quadraticCurveTo(-hw, hh, -hw, hh - r)
-    p.lineTo(-hw, -hh + r)
-    p.quadraticCurveTo(-hw, -hh, -hw + r, -hh)
-    return p
-  }
-
-  const outer = roundedRect(outerHalfZ, outerHalfY, outerR, false) as THREE.Shape
-  const innerHole = roundedRect(innerHalfZ, innerHalfY, innerR, true) as THREE.Path
-  outer.holes.push(innerHole)
-
-  const geo = new THREE.ExtrudeGeometry(outer, {
-    depth: collarThicknessX,
-    bevelEnabled: false,
-    curveSegments: 16,
-  })
-  // Center along extrusion axis Z, then rotate so sleeve wraps around the X axis
-  geo.translate(0, 0, -collarThicknessX / 2)
-  geo.rotateY(Math.PI / 2)
-  // Align vertically to handle center (Y = heightMm / 2) and horizontally to splitX
-  geo.translate(splitX, heightMm / 2, 0)
-  geo.computeVertexNormals()
-  return geo
-}
-
-/**
- * Apply Split Axis orientation across ALL bodies as a single unified assembly so
- * every part keeps exact concentric alignment and sits cleanly on print bed Y = 0.
- */
 function orientAssembly(bodies: GeneratedBody[], axis: SplitAxis): void {
   for (const b of bodies) {
     if (axis === 'Z') {
@@ -377,46 +429,42 @@ export function generateInterlockAssembly(
       }
     : DEFAULT_DIMS[params.model]
 
-  const { shapeA, shapeB, splitX, hingePocket } = buildInterlockShapes2D(baseDims.w, baseDims.d, params)
-  const clear = THREE.MathUtils.clamp(params.clearanceMm, 0, 0.3)
+  const bodies: GeneratedBody[] = []
 
-  const geoA = extrudeExactBody(shapeA, baseDims.h)
-  const geoB = extrudeExactBody(shapeB, baseDims.h)
+  if (params.model === 'handle' && params.interlockType === 'bridge') {
+    const { shapeA, shapeB, shapeC } = buildHandleBridgeShapes(baseDims.w, baseDims.d, params)
+    bodies.push(
+      { id: 'body-a', name: 'Handle_Core_T1', toolheadId: 1, geometry: extrudeExactBody(shapeA, baseDims.h) },
+      { id: 'body-b', name: 'Handle_Grip_T2', toolheadId: 2, geometry: extrudeExactBody(shapeB, baseDims.h) },
+      { id: 'body-c', name: 'Bridge_Core_T3', toolheadId: 3, geometry: extrudeExactBody(shapeC, baseDims.h) }
+    )
+  } else {
+    const { shapeA, shapeB, hingePocket } = buildStandardInterlockShapes(baseDims.w, baseDims.d, params)
+    bodies.push(
+      {
+        id: 'body-a',
+        name: params.model === 'coupon' ? 'Body_A_RigidCore' : params.model === 'handle' ? 'Handle_Core_T1' : 'Mount_Flange_T1',
+        toolheadId: 1,
+        geometry: extrudeExactBody(shapeA, baseDims.h),
+      },
+      {
+        id: 'body-b',
+        name: params.model === 'coupon' ? 'Body_B_FlexGrip' : params.model === 'handle' ? 'Handle_Grip_T2' : 'Flex_Seal_T2',
+        toolheadId: 2,
+        geometry: extrudeExactBody(shapeB, baseDims.h),
+      }
+    )
 
-  const bodies: GeneratedBody[] = [
-    {
-      id: 'body-a',
-      name: params.model === 'coupon' ? 'Body_A_RigidCore' : params.model === 'handle' ? 'Handle_Core_T1' : 'Mount_Flange_T1',
-      toolheadId: 1,
-      geometry: geoA,
-    },
-    {
-      id: 'body-b',
-      name: params.model === 'coupon' ? 'Body_B_FlexGrip' : params.model === 'handle' ? 'Handle_Grip_T2' : 'Flex_Seal_T2',
-      toolheadId: 2,
-      geometry: geoB,
-    },
-  ]
-
-  // True non-overlapping Toolhead 3 reinforcement body
-  if (params.model === 'handle') {
-    const collarGeo = buildHollowHandleCollar(splitX, baseDims.h, baseDims.d, clear)
-    bodies.push({
-      id: 'body-c',
-      name: 'Retainer_Collar_T3',
-      toolheadId: 3,
-      geometry: collarGeo,
-    })
-  } else if (params.model === 'hinge' && hingePocket) {
-    // Centered rectangular spine seated inside the carved T1/T2 pocket with exact clearanceMm on all 4 sides
-    const pinGeo = new THREE.BoxGeometry(hingePocket.halfW * 2, baseDims.h, hingePocket.halfD * 2)
-    pinGeo.translate(hingePocket.splitX, baseDims.h / 2, 0)
-    bodies.push({
-      id: 'body-c',
-      name: 'Lock_Spine_T3',
-      toolheadId: 3,
-      geometry: pinGeo,
-    })
+    if (hingePocket) {
+      const pinGeo = new THREE.BoxGeometry(hingePocket.halfW * 2, baseDims.h, hingePocket.halfD * 2)
+      pinGeo.translate(hingePocket.splitX, baseDims.h / 2, 0)
+      bodies.push({
+        id: 'body-c',
+        name: 'Lock_Spine_T3',
+        toolheadId: 3,
+        geometry: pinGeo,
+      })
+    }
   }
 
   orientAssembly(bodies, params.splitAxis)
@@ -452,10 +500,6 @@ export function generateInterlockAssembly(
   }
 }
 
-/**
- * Lightweight binary & ASCII STL dimension extractor so users can upload
- * their own .stl part and automatically size the split-plane interlock assembly.
- */
 export function parseStlDimensions(buffer: ArrayBuffer): THREE.Vector3 {
   const dv = new DataView(buffer)
   const isBinary = buffer.byteLength >= 84 && dv.getUint32(80, true) * 50 + 84 === buffer.byteLength
@@ -467,7 +511,7 @@ export function parseStlDimensions(buffer: ArrayBuffer): THREE.Vector3 {
     const triCount = dv.getUint32(80, true)
     let offset = 84
     for (let i = 0; i < triCount; i++) {
-      offset += 12 // normal
+      offset += 12
       for (let v = 0; v < 3; v++) {
         const x = dv.getFloat32(offset, true)
         const y = dv.getFloat32(offset + 4, true)
@@ -480,7 +524,7 @@ export function parseStlDimensions(buffer: ArrayBuffer): THREE.Vector3 {
         if (y > maxY) maxY = y
         if (z > maxZ) maxZ = z
       }
-      offset += 2 // attribute byte count
+      offset += 2
     }
   } else {
     const text = new TextDecoder().decode(buffer)

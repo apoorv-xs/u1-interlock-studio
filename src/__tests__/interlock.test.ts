@@ -65,10 +65,22 @@ describe('U1 Interlock Studio — 81-Config Zero-Overlap Geometry & 3MF Matrix',
             })
 
             try {
-              const expectedBodies = model === 'coupon' ? 2 : 3
+              // T3 exists EXCLUSIVELY in Bridge mode for Handle & Hinge
+              const expectedBodies =
+                interlockType === 'bridge' && (model === 'handle' || model === 'hinge') ? 3 : 2
               expect(asm.bodies.length).toBe(expectedBodies)
               expect(asm.stats.isWatertightHint).toBe(true)
               expect(Math.abs(asm.bounds.min.y)).toBeLessThan(0.02)
+
+              // Exact nominal dimensions on X-axis (zero collar bulge!)
+              if (splitAxis === 'X') {
+                const nomW = model === 'coupon' ? 68 : model === 'handle' ? 112 : 80
+                const nomH = model === 'coupon' ? 10 : model === 'handle' ? 24 : 12
+                const nomD = model === 'coupon' ? 28 : model === 'handle' ? 30 : 40
+                expect(Math.abs(asm.stats.widthMm - nomW)).toBeLessThan(0.15)
+                expect(Math.abs(asm.stats.heightMm - nomH)).toBeLessThan(0.15)
+                expect(Math.abs(asm.stats.depthMm - nomD)).toBeLessThan(0.15)
+              }
 
               for (const b of asm.bodies) {
                 assertFiniteGeometry(b)
@@ -103,32 +115,31 @@ describe('U1 Interlock Studio — 81-Config Zero-Overlap Geometry & 3MF Matrix',
                     minOuterBx = Math.min(minOuterBx, posB.getX(i))
                   }
                 }
-                expect(minOuterBx - maxOuterAx).toBeGreaterThanOrEqual(clearanceMm - 0.01)
 
-                // Handle hollow collar clearance: every A/B vertex must stay strictly inside collar inner cavity
-                if (model === 'handle' && bodyC) {
-                  const innerHalfZ = 30 / 2 + clearanceMm + 0.08
-                  const innerHalfY = 24 / 2 + clearanceMm + 0.08
-                  const cBox = new THREE.Box3().setFromBufferAttribute(
-                    bodyC.geometry.getAttribute('position') as THREE.BufferAttribute
-                  )
-                  const collarCenterY = (cBox.min.y + cBox.max.y) / 2
-                  for (const b of [bodyA, bodyB]) {
-                    const p = b.geometry.getAttribute('position')
-                    for (let i = 0; i < p.count; i++) {
-                      expect(Math.abs(p.getZ(i))).toBeLessThan(innerHalfZ - 0.01)
-                      expect(Math.abs(p.getY(i) - collarCenterY)).toBeLessThan(innerHalfY - 0.01)
+                if (model === 'handle' && interlockType === 'bridge' && bodyC) {
+                  // Verify T1 <-> T3 and T3 <-> T2 flush outer seam clearance
+                  const posC = bodyC.geometry.getAttribute('position')
+                  let minOuterCx = Infinity
+                  let maxOuterCx = -Infinity
+                  for (let i = 0; i < posC.count; i++) {
+                    const z = Math.abs(posC.getZ(i))
+                    if (Math.abs(z - halfD) < 0.05) {
+                      minOuterCx = Math.min(minOuterCx, posC.getX(i))
+                      maxOuterCx = Math.max(maxOuterCx, posC.getX(i))
                     }
                   }
+                  expect(minOuterCx - maxOuterAx).toBeGreaterThanOrEqual(clearanceMm - 0.01)
+                  expect(minOuterBx - maxOuterCx).toBeGreaterThanOrEqual(clearanceMm - 0.01)
+                } else {
+                  expect(minOuterBx - maxOuterAx).toBeGreaterThanOrEqual(clearanceMm - 0.01)
                 }
 
                 // Hinge Lock_Spine_T3 pocket clearance: zero A/B vertices inside T3 box expanded by clearance - 0.01
-                if (model === 'hinge' && bodyC) {
+                if (model === 'hinge' && interlockType === 'bridge' && bodyC) {
                   const boxC = new THREE.Box3().setFromBufferAttribute(
                     bodyC.geometry.getAttribute('position') as THREE.BufferAttribute
                   )
                   boxC.expandByScalar(clearanceMm - 0.01)
-                  // Ensure spine is strictly centered on splitX (no +0.5 asymmetric shift)
                   const cCenter = new THREE.Vector3()
                   boxC.getCenter(cCenter)
                   expect(Math.abs(cCenter.x - splitX)).toBeLessThan(0.01)
