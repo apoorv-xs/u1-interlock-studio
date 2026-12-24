@@ -73,7 +73,7 @@ export function ViewportFallback2D({
         <circle cx="170" cy="170" r="14" fill="#12161c" stroke="rgba(255,255,255,0.2)" strokeWidth="1.5" />
         <circle cx={510 + sep} cy="170" r="14" fill="#12161c" stroke="rgba(255,255,255,0.2)" strokeWidth="1.5" />
         <text x="120" y="302" fill="#98a5b5" fontSize="12" fontFamily="JetBrains Mono, monospace">
-          2D Ortho Preview ({params.interlockType} · {count}× · {params.interlockDepthMm.toFixed(1)}mm depth · {params.clearanceMm.toFixed(2)}mm gap)
+          2D Ortho Preview ({params.interlockType === 'mushroom' ? 'T-Anchor' : params.interlockType === 'bridge' ? 'Bridge' : 'Dovetail'} · {count}× · {params.interlockDepthMm.toFixed(1)}mm depth · {params.clearanceMm.toFixed(2)}mm gap)
         </text>
         {assembly && (
           <text x="120" y="320" fill="#6d7a8a" fontSize="11" fontFamily="JetBrains Mono, monospace">

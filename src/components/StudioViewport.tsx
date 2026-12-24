@@ -201,6 +201,38 @@ export function StudioViewport({
     }
   }, [])
 
+  // Helper to apply current Exploded View offsets & clip plane
+  const applyTransformState = () => {
+    const heightMm = assembly?.stats.heightMm ?? 24
+    const widthMm = assembly?.stats.widthMm ?? 24
+    const liftY = explodeFactor * Math.max(heightMm * 2.6, 32)
+    const slideX = explodeFactor * Math.max(widthMm * 2.6, 32)
+    const isBridgeThreeBody = params.interlockType === 'bridge' && meshesRef.current.length === 3
+
+    for (const entry of meshesRef.current) {
+      let shouldSlide = false
+      if (isBridgeThreeBody) {
+        shouldSlide = entry.id === 'body-c'
+      } else {
+        shouldSlide = entry.id === 'body-b'
+      }
+
+      if (!shouldSlide) {
+        entry.mesh.position.set(0, 0, 0)
+      } else if (splitAxis === 'Y') {
+        entry.mesh.position.set(slideX, 0, 0)
+      } else {
+        entry.mesh.position.set(0, liftY, 0)
+      }
+    }
+
+    const minZ = assembly?.bounds.min.z ?? -24
+    const maxZ = assembly?.bounds.max.z ?? 24
+    const spanZ = Math.max(8, maxZ - minZ)
+    const constant = clipPosition >= 0.99 ? 1000 : maxZ - (1 - clipPosition) * spanZ
+    clipPlaneRef.current.constant = constant
+  }
+
   // 2. Rebuild mesh instances when assembly changes
   useEffect(() => {
     const group = groupRef.current
@@ -233,51 +265,24 @@ export function StudioViewport({
         side: THREE.DoubleSide,
         wireframe,
         transparent: xray,
-        opacity: xray ? 0.52 : 1.0,
+        depthWrite: !xray,
+        opacity: xray ? 0.5 : 1.0,
       })
 
       const mesh = new THREE.Mesh(body.geometry, mat)
-      mesh.castShadow = !xray
-      mesh.receiveShadow = true
+      mesh.castShadow = !xray && !wireframe
+      mesh.receiveShadow = !wireframe
       group.add(mesh)
       meshesRef.current.push({ id: body.id, toolheadId: body.toolheadId, mesh })
     }
+
+    // Re-apply Exploded View & Clip immediately so Wireframe/X-Ray toggles never snap back to 0%
+    applyTransformState()
   }, [assembly, toolheads, wireframe, xray])
 
   // 3. Apply live Exploded View along the TRUE non-locking extrusion axis (zero wall clipping!)
-  // Note: Three.js is Y-up (print-bed Z = Three.js Y).
-  // - Split X or Z -> extrusion/slide axis is Three.js +Y (vertical lift out of pockets)
-  // - Split Y      -> rotateZ(90°) puts extrusion axis on Three.js X (horizontal slide out of pockets)
   useEffect(() => {
-    const heightMm = assembly?.stats.heightMm ?? 24
-    const widthMm = assembly?.stats.widthMm ?? 24
-    // Scale so 40% Exploded View clears the full extrusion height (~1.05x) cleanly
-    const liftY = explodeFactor * Math.max(heightMm * 2.6, 32)
-    const slideX = explodeFactor * Math.max(widthMm * 2.6, 32)
-    const isBridgeThreeBody = params.interlockType === 'bridge' && meshesRef.current.length === 3
-
-    for (const entry of meshesRef.current) {
-      let shouldSlide = false
-      if (isBridgeThreeBody) {
-        // Bridge mode (T1, T3, T2): keep T1 & T2 anchored on plate; slide T3 cleanly out of both pockets
-        shouldSlide = entry.id === 'body-c'
-      } else {
-        // Dovetail / T-Anchor (2 bodies): keep T1 anchored; slide T2 cleanly along the extrusion axis
-        shouldSlide = entry.id === 'body-b'
-      }
-
-      if (!shouldSlide) {
-        entry.mesh.position.set(0, 0, 0)
-      } else if (splitAxis === 'Y') {
-        entry.mesh.position.set(slideX, 0, 0)
-      } else {
-        entry.mesh.position.set(0, liftY, 0)
-      }
-    }
-
-    // Clipping plane sweeps across Z (front-to-back) to reveal internal dovetail/anchor teeth
-    const constant = clipPosition >= 0.99 ? 1000 : -24 + clipPosition * 48
-    clipPlaneRef.current.constant = constant
+    applyTransformState()
   }, [explodeFactor, clipPosition, splitAxis, assembly, params.interlockType])
 
   if (webglUnavailable) {

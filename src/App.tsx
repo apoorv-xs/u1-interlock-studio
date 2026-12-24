@@ -305,24 +305,26 @@ export default function App() {
                   ))}
                 </div>
 
-                <div className="field">
-                  <div className="field-row">
-                    <span>Length (X)</span>
-                    <span className="field-val">{customPart.lengthMm} mm</span>
+                {customPart.shape !== 'cylinder' && (
+                  <div className="field">
+                    <div className="field-row">
+                      <span>Length (X)</span>
+                      <span className="field-val">{customPart.lengthMm} mm</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={36}
+                      max={180}
+                      step={2}
+                      value={customPart.lengthMm}
+                      onChange={(e) => updateCustomPart({ lengthMm: Number(e.target.value) })}
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={36}
-                    max={180}
-                    step={2}
-                    value={customPart.lengthMm}
-                    onChange={(e) => updateCustomPart({ lengthMm: Number(e.target.value) })}
-                  />
-                </div>
+                )}
 
                 <div className="field">
                   <div className="field-row">
-                    <span>Width (Z)</span>
+                    <span>{customPart.shape === 'cylinder' ? 'Diameter (mm)' : 'Width (Z)'}</span>
                     <span className="field-val">{customPart.widthMm} mm</span>
                   </div>
                   <input
@@ -331,14 +333,27 @@ export default function App() {
                     max={120}
                     step={2}
                     value={customPart.widthMm}
-                    onChange={(e) => updateCustomPart({ widthMm: Number(e.target.value) })}
+                    onChange={(e) => {
+                      const val = Number(e.target.value)
+                      updateCustomPart(
+                        customPart.shape === 'cylinder'
+                          ? { widthMm: val, lengthMm: val }
+                          : { widthMm: val }
+                      )
+                    }}
                   />
                 </div>
 
                 <div className="field">
                   <div className="field-row">
-                    <span>Height (Y)</span>
-                    <span className="field-val">{customPart.heightMm} mm</span>
+                    <span>
+                      {customPart.shape === 'l_bracket' ? 'Base Height (Y)' : 'Height (Y)'}
+                    </span>
+                    <span className="field-val">
+                      {customPart.shape === 'l_bracket'
+                        ? `${customPart.heightMm} mm · Total ${Math.max(customPart.heightMm + 8, Math.min(customPart.heightMm * 2.1, 48)).toFixed(1)} mm`
+                        : `${customPart.heightMm} mm`}
+                    </span>
                   </div>
                   <input
                     type="range"
