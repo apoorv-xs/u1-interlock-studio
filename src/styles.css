@@ -451,6 +451,63 @@ select {
   z-index: 40;
 }
 
+.custom-part-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(14, 17, 22, 0.5);
+  border: 1px solid var(--border);
+}
+
+.shape-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.shape-grid .seg-btn {
+  height: 28px;
+  font-size: 11px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.checkbox-row input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
+.warn-banner,
+.ok-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.warn-banner {
+  background: rgba(217, 100, 93, 0.14);
+  border: 1px solid rgba(217, 100, 93, 0.38);
+  color: #f3a6a1;
+}
+
+.ok-banner {
+  background: rgba(91, 189, 138, 0.14);
+  border: 1px solid rgba(91, 189, 138, 0.36);
+  color: #8ee0b4;
+}
+
 @media (max-width: 1024px) {
   .workspace {
     grid-template-columns: 1fr;

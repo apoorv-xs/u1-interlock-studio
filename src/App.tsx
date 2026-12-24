@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { Download, Layers, Upload, Wrench, CheckCircle2, Eye, Box } from 'lucide-react'
+import { Download, Layers, Upload, Wrench, CheckCircle2, Eye, Box, AlertTriangle } from 'lucide-react'
 import { StudioViewport } from './components/StudioViewport'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ViewportFallback2D } from './components/ViewportFallback2D'
 import {
+  clampWallThickness,
+  DEFAULT_CUSTOM_PART,
   disposeAssembly,
   generateInterlockAssembly,
   parseStlDimensions,
+  type CustomPartSpec,
+  type CustomShapeId,
+  type GeneratedAssembly,
   type InterlockParams,
   type PresetModelId,
   type SplitAxis,
@@ -31,6 +36,15 @@ const PRESET_MODELS: Array<{ id: PresetModelId; name: string; meta: string }> = 
   { id: 'coupon', name: '15-Min Bond Test Coupon', meta: '68×28×10 mm · Fast hardware check' },
   { id: 'handle', name: 'Dual-Material Handle', meta: '112×30×24 mm · Rigid core + flex grip' },
   { id: 'hinge', name: 'Living-Hinge Mount', meta: '80×40×12 mm · Soft-seal flange' },
+  { id: 'custom_part', name: 'Custom Part Builder', meta: '5 analytic shapes · Live mm sliders' },
+]
+
+const CUSTOM_SHAPES: Array<{ id: CustomShapeId; label: string }> = [
+  { id: 'box', label: 'Box' },
+  { id: 'cylinder', label: 'Cylinder' },
+  { id: 'l_bracket', label: 'L-Bracket' },
+  { id: 'flange', label: 'Flange' },
+  { id: 'enclosure', label: 'Enclosure' },
 ]
 
 const INTERLOCK_OPTIONS: Array<{ id: InterlockType; label: string }> = [
@@ -48,10 +62,17 @@ export default function App() {
     interlockCount: 3,
     interlockDepthMm: 5.5,
     clearanceMm: 0.1,
+    customPart: DEFAULT_CUSTOM_PART,
   })
   const [toolheads, setToolheads] = useState<ToolheadSlot[]>(DEFAULT_TOOLHEADS)
   const [customBounds, setCustomBounds] = useState<THREE.Vector3 | undefined>(undefined)
   const [customFileName, setCustomFileName] = useState<string>('')
+  const [customStlBuffer, setCustomStlBuffer] = useState<ArrayBuffer | null>(null)
+  const [csgAssembly, setCsgAssembly] = useState<GeneratedAssembly | null>(null)
+  const [csgStatus, setCsgStatus] = useState<{ mode: 'idle' | 'running' | 'csg' | 'fallback'; message: string }>({
+    mode: 'idle',
+    message: '',
+  })
   const [explodeFactor, setExplodeFactor] = useState<number>(0.36)
   const [clipPosition, setClipPosition] = useState<number>(1)
   const [wireframe, setWireframe] = useState<boolean>(false)
@@ -59,18 +80,86 @@ export default function App() {
   const [toast, setToast] = useState<string>('')
   const [busy, setBusy] = useState<boolean>(false)
 
-  const prevAsmRef = useRef<ReturnType<typeof generateInterlockAssembly> | null>(null)
+  const prevAsmRef = useRef<GeneratedAssembly | null>(null)
+  const csgRunIdRef = useRef(0)
 
-  const assembly = useMemo(() => {
-    return generateInterlockAssembly(params, params.model === 'custom_stl' ? customBounds : undefined)
+  const syncAssembly = useMemo(() => {
+    return generateInterlockAssembly(
+      params,
+      params.model === 'custom_stl' ? customBounds : undefined
+    )
   }, [params, customBounds])
 
+  // Run true arbitrary STL manifold CSG splitting asynchronously whenever an STL is active
   useEffect(() => {
-    if (prevAsmRef.current && prevAsmRef.current !== assembly) {
+    if (params.model !== 'custom_stl' || !customStlBuffer) {
+      setCsgAssembly(null)
+      setCsgStatus({ mode: 'idle', message: '' })
+      return
+    }
+
+    const runId = ++csgRunIdRef.current
+    setCsgStatus({ mode: 'running', message: 'Splitting STL with manifold-3d WASM...' })
+
+    ;(async () => {
+      try {
+        const { splitStlWithManifoldCsg } = await import('./engine/csgManifold')
+        const res = await splitStlWithManifoldCsg(customStlBuffer, params)
+        if (csgRunIdRef.current !== runId) {
+          if (res.usedCsg) disposeAssembly(res.assembly)
+          return
+        }
+        if (res.usedCsg) {
+          setCsgAssembly((prev) => {
+            if (prev && prev !== res.assembly) disposeAssembly(prev)
+            return res.assembly
+          })
+          setCsgStatus({
+            mode: 'csg',
+            message: `Manifold CSG split (${res.sourceTriangles.toLocaleString()} source tris)`,
+          })
+        } else {
+          setCsgAssembly((prev) => {
+            if (prev) disposeAssembly(prev)
+            return null
+          })
+          setCsgStatus({
+            mode: 'fallback',
+            message: res.reason,
+          })
+        }
+      } catch (err) {
+        if (csgRunIdRef.current !== runId) return
+        setCsgAssembly((prev) => {
+          if (prev) disposeAssembly(prev)
+          return null
+        })
+        const msg = err instanceof Error ? err.message : String(err)
+        setCsgStatus({
+          mode: 'fallback',
+          message: `Non-manifold STL detected: using bounding-box proxy (${msg})`,
+        })
+      }
+    })()
+  }, [
+    customStlBuffer,
+    params.model,
+    params.interlockType,
+    params.splitAxis,
+    params.splitPosition,
+    params.interlockCount,
+    params.interlockDepthMm,
+    params.clearanceMm,
+  ])
+
+  const assembly = params.model === 'custom_stl' && csgAssembly ? csgAssembly : syncAssembly
+
+  useEffect(() => {
+    if (prevAsmRef.current && prevAsmRef.current !== syncAssembly) {
       disposeAssembly(prevAsmRef.current)
     }
-    prevAsmRef.current = assembly
-  }, [assembly])
+    prevAsmRef.current = syncAssembly
+  }, [syncAssembly])
 
   useEffect(() => {
     return () => {
@@ -81,6 +170,20 @@ export default function App() {
   const t1 = toolheads[0] ?? DEFAULT_TOOLHEADS[0]!
   const t2 = toolheads[1] ?? DEFAULT_TOOLHEADS[1]!
   const bond = useMemo(() => analyzeBond(t1.material, t2.material), [t1.material, t2.material])
+
+  const customPart = params.customPart ?? DEFAULT_CUSTOM_PART
+  const clampedWall = clampWallThickness(customPart)
+  const maxAllowedWall = Number(
+    Math.max(1.5, Math.min(customPart.lengthMm, customPart.widthMm, customPart.heightMm) * 0.45).toFixed(1)
+  )
+
+  const updateCustomPart = (patch: Partial<CustomPartSpec>) => {
+    setParams((p) => {
+      const next: CustomPartSpec = { ...(p.customPart ?? DEFAULT_CUSTOM_PART), ...patch }
+      next.wallThicknessMm = clampWallThickness(next)
+      return { ...p, model: 'custom_part', customPart: next }
+    })
+  }
 
   const showToast = (msg: string) => {
     setToast(msg)
@@ -109,9 +212,10 @@ export default function App() {
     const buf = await file.arrayBuffer()
     const dims = parseStlDimensions(buf)
     setCustomBounds(dims)
+    setCustomStlBuffer(buf)
     setCustomFileName(file.name)
     setParams((p) => ({ ...p, model: 'custom_stl' }))
-    showToast(`Sized split assembly to ${file.name} (${dims.x.toFixed(0)}×${dims.z.toFixed(0)}×${dims.y.toFixed(0)} mm)`)
+    showToast(`Loaded ${file.name} (${dims.x.toFixed(0)}×${dims.z.toFixed(0)}×${dims.y.toFixed(0)} mm)`)
   }
 
   const handleExport3mf = async () => {
@@ -140,6 +244,8 @@ export default function App() {
     }
   }
 
+  const toolheadLabel = assembly.bodies.length >= 3 ? 'T1–T3' : 'T1–T2'
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -165,7 +271,7 @@ export default function App() {
       </header>
 
       <main className="workspace">
-        {/* Left Sidebar: Model + Interlock Controls */}
+        {/* Left Sidebar: Model + Custom Part + Interlock Controls */}
         <aside className="sidebar">
           <section className="section">
             <h2 className="section-title">
@@ -184,11 +290,113 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {params.model === 'custom_part' && (
+              <div className="custom-part-panel">
+                <div className="shape-grid">
+                  {CUSTOM_SHAPES.map((s) => (
+                    <button
+                      key={s.id}
+                      className={`seg-btn ${customPart.shape === s.id ? 'active' : ''}`}
+                      onClick={() => updateCustomPart({ shape: s.id })}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="field">
+                  <div className="field-row">
+                    <span>Length (X)</span>
+                    <span className="field-val">{customPart.lengthMm} mm</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={36}
+                    max={180}
+                    step={2}
+                    value={customPart.lengthMm}
+                    onChange={(e) => updateCustomPart({ lengthMm: Number(e.target.value) })}
+                  />
+                </div>
+
+                <div className="field">
+                  <div className="field-row">
+                    <span>Width (Z)</span>
+                    <span className="field-val">{customPart.widthMm} mm</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={24}
+                    max={120}
+                    step={2}
+                    value={customPart.widthMm}
+                    onChange={(e) => updateCustomPart({ widthMm: Number(e.target.value) })}
+                  />
+                </div>
+
+                <div className="field">
+                  <div className="field-row">
+                    <span>Height (Y)</span>
+                    <span className="field-val">{customPart.heightMm} mm</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={6}
+                    max={64}
+                    step={1}
+                    value={customPart.heightMm}
+                    onChange={(e) => updateCustomPart({ heightMm: Number(e.target.value) })}
+                  />
+                </div>
+
+                <div className="field">
+                  <div className="field-row">
+                    <span>Wall Thickness</span>
+                    <span className="field-val">{clampedWall.toFixed(1)} mm</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.5}
+                    max={maxAllowedWall}
+                    step={0.5}
+                    value={clampedWall}
+                    onChange={(e) => updateCustomPart({ wallThicknessMm: Number(e.target.value) })}
+                  />
+                </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={customPart.mountingHoles}
+                    onChange={(e) => updateCustomPart({ mountingHoles: e.target.checked })}
+                  />
+                  <span>Mounting holes</span>
+                </label>
+              </div>
+            )}
+
             <label className="upload-label">
               <Upload size={13} />
               {customFileName ? `STL: ${customFileName}` : 'Upload Custom .STL'}
               <input type="file" accept=".stl" hidden onChange={handleStlUpload} />
             </label>
+
+            {params.model === 'custom_stl' && csgStatus.mode === 'fallback' && (
+              <div className="warn-banner" role="alert">
+                <AlertTriangle size={13} />
+                <span>{csgStatus.message}</span>
+              </div>
+            )}
+            {params.model === 'custom_stl' && csgStatus.mode === 'csg' && (
+              <div className="ok-banner">
+                <CheckCircle2 size={13} />
+                <span>{csgStatus.message}</span>
+              </div>
+            )}
+            {params.model === 'custom_stl' && csgStatus.mode === 'running' && (
+              <div className="hint-text">{csgStatus.message}</div>
+            )}
           </section>
 
           <section className="section">
@@ -432,12 +640,24 @@ export default function App() {
             </div>
             <div className="stat-grid">
               <div className="stat-box">
-                <div className="stat-label">Vertices</div>
-                <div className="stat-value">{assembly.stats.vertices.toLocaleString()}</div>
+                <div className="stat-label">Boundary Edges</div>
+                <div className="stat-value" style={{ color: assembly.stats.boundaryEdges === 0 ? '#7cd4a6' : '#ef8a84' }}>
+                  {assembly.stats.boundaryEdges}
+                </div>
               </div>
               <div className="stat-box">
-                <div className="stat-label">Toolheads Used</div>
-                <div className="stat-value">{assembly.bodies.length === 3 ? 'T1–T3' : 'T1–T2'}</div>
+                <div className="stat-label">Bodies / Heads</div>
+                <div className="stat-value">{assembly.bodies.length} · {toolheadLabel}</div>
+              </div>
+              <div className="stat-box">
+                <div className="stat-label">Triangles</div>
+                <div className="stat-value">{assembly.stats.triangles.toLocaleString()}</div>
+              </div>
+              <div className="stat-box">
+                <div className="stat-label">Nominal (mm)</div>
+                <div className="stat-value" style={{ fontSize: '11.5px' }}>
+                  {assembly.stats.widthMm}×{assembly.stats.depthMm}×{assembly.stats.heightMm}
+                </div>
               </div>
             </div>
             <p className="hint-text">

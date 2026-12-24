@@ -12,6 +12,7 @@
   "dependencies": {
     "jszip": "^3.10.1",
     "lucide-react": "^0.468.0",
+    "manifold-3d": "^4.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": "^0.172.0"

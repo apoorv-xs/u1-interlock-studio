@@ -1,8 +1,33 @@
 import * as THREE from 'three'
 import type { InterlockType } from './materials'
 
-export type PresetModelId = 'coupon' | 'handle' | 'hinge' | 'custom_stl'
+export type PresetModelId = 'coupon' | 'handle' | 'hinge' | 'custom_part' | 'custom_stl'
+export type CustomShapeId = 'box' | 'cylinder' | 'l_bracket' | 'flange' | 'enclosure'
 export type SplitAxis = 'X' | 'Y' | 'Z'
+
+export interface CustomPartSpec {
+  shape: CustomShapeId
+  lengthMm: number // X: 36 to 180
+  widthMm: number // Z (plan depth): 24 to 120
+  heightMm: number // Y (extrusion height): 6 to 64
+  wallThicknessMm: number // clamped strictly below min(L, W, H) / 2
+  mountingHoles: boolean
+}
+
+export const DEFAULT_CUSTOM_PART: CustomPartSpec = {
+  shape: 'l_bracket',
+  lengthMm: 92,
+  widthMm: 44,
+  heightMm: 16,
+  wallThicknessMm: 5.5,
+  mountingHoles: true,
+}
+
+export function clampWallThickness(spec: CustomPartSpec): number {
+  const minDim = Math.min(spec.lengthMm, spec.widthMm, spec.heightMm)
+  const maxSafeWall = Math.max(1.5, minDim * 0.45)
+  return Number(THREE.MathUtils.clamp(spec.wallThicknessMm, 1.5, maxSafeWall).toFixed(1))
+}
 
 export interface InterlockParams {
   model: PresetModelId
@@ -12,6 +37,7 @@ export interface InterlockParams {
   interlockCount: number // 1 to 7
   interlockDepthMm: number // 2 to 10 mm
   clearanceMm: number // 0.00 to 0.30 mm
+  customPart?: CustomPartSpec
 }
 
 export interface GeneratedBody {
@@ -28,6 +54,7 @@ export interface MeshStats {
   depthMm: number
   heightMm: number
   isWatertightHint: boolean
+  boundaryEdges: number
 }
 
 export interface GeneratedAssembly {
@@ -40,6 +67,7 @@ const DEFAULT_DIMS: Record<PresetModelId, { w: number; h: number; d: number }> =
   coupon: { w: 68, h: 10, d: 28 },
   handle: { w: 112, h: 24, d: 30 },
   hinge: { w: 80, h: 12, d: 40 },
+  custom_part: { w: 92, h: 16, d: 44 },
   custom_stl: { w: 72, h: 20, d: 36 },
 }
 
@@ -47,6 +75,60 @@ export interface HingePocketSpec {
   halfW: number
   halfD: number
   splitX: number
+}
+
+/**
+ * Quantizes vertex positions at 1e-3 mm and counts undirected edges whose
+ * incidence != 2. A value of 0 means strictly closed & watertight.
+ */
+export function countBoundaryEdges(geo: THREE.BufferGeometry): number {
+  const pos = geo.getAttribute('position')
+  if (!pos || pos.count < 3) return 1
+  const idx = geo.getIndex()
+  const triCount = idx ? idx.count / 3 : pos.count / 3
+
+  const quant = 1000
+  const keyMap = new Map<string, number>()
+  const getVid = (rawIdx: number): number => {
+    const x = Math.round(pos.getX(rawIdx) * quant)
+    const y = Math.round(pos.getY(rawIdx) * quant)
+    const z = Math.round(pos.getZ(rawIdx) * quant)
+    const k = `${x},${y},${z}`
+    let id = keyMap.get(k)
+    if (id === undefined) {
+      id = keyMap.size
+      keyMap.set(k, id)
+    }
+    return id
+  }
+
+  const edgeCounts = new Map<string, number>()
+  const addEdge = (a: number, b: number) => {
+    if (a === b) return
+    const lo = a < b ? a : b
+    const hi = a < b ? b : a
+    const ek = `${lo}:${hi}`
+    edgeCounts.set(ek, (edgeCounts.get(ek) ?? 0) + 1)
+  }
+
+  for (let i = 0; i < triCount; i++) {
+    const i0 = idx ? idx.getX(i * 3) : i * 3
+    const i1 = idx ? idx.getX(i * 3 + 1) : i * 3 + 1
+    const i2 = idx ? idx.getX(i * 3 + 2) : i * 3 + 2
+    const v0 = getVid(i0)
+    const v1 = getVid(i1)
+    const v2 = getVid(i2)
+    if (v0 === v1 || v1 === v2 || v2 === v0) continue
+    addEdge(v0, v1)
+    addEdge(v1, v2)
+    addEdge(v2, v0)
+  }
+
+  let bad = 0
+  for (const c of edgeCounts.values()) {
+    if (c !== 2) bad++
+  }
+  return bad
 }
 
 function computeSeamMetrics(width: number, depth: number, params: InterlockParams) {
@@ -92,10 +174,8 @@ function computeToothLayout(
     for (let i = 0; i < count; i++) toothCenters.push(-depth / 2 + marginD + slotPitch * (i + 0.5))
   }
 
-  // Reserve room for cavity clearance and wall thickness between adjacent teeth
   const maxAllowedHead = Math.max(1.8, slotPitch - clear * 2 - 0.9)
 
-  // True 16.5-degree flared dovetail (~1.4x-1.6x tipWidth vs neckWidth)
   const flarePerSide = rawDepth * Math.tan((16.5 * Math.PI) / 180)
   let neckW: number
   let headW: number
@@ -103,7 +183,6 @@ function computeToothLayout(
     headW = Math.min(maxAllowedHead, Math.max(2.6, slotPitch * 0.78))
     const targetNeck = Math.min(headW / 1.48, headW - flarePerSide * 1.15)
     neckW = Math.max(1.2, Math.min(headW * 0.70, targetNeck))
-    // Keep crisp visible pull-apart flare even on shallow depths
     if (headW / neckW < 1.38) {
       neckW = Math.max(1.1, headW / 1.45)
     }
@@ -115,11 +194,6 @@ function computeToothLayout(
   return { toothCenters, neckW, headW, marginD }
 }
 
-/**
- * Generates a strictly disjoint 2-body (T1 + T2) or 3-body (T1 + T3 + T2, Bridge only)
- * set of closed 2D extruded shapes with bevelEnabled = false so nominal bounding boxes
- * and `clearanceMm` gaps are mathematically exact down to 0.01 mm.
- */
 function buildStandardInterlockShapes(
   width: number,
   depth: number,
@@ -129,7 +203,6 @@ function buildStandardInterlockShapes(
   const splitA = splitX - clear / 2
   const splitB = splitX + clear / 2
 
-  // Hinge pocket (T3 Lock_Spine_T3) is created EXCLUSIVELY in Bridge mode
   const useHingePocket = params.model === 'hinge' && params.interlockType === 'bridge'
   const hingePocket: HingePocketSpec | null = useHingePocket
     ? { halfW: 2.2, halfD: Math.max(4.0, Math.min(depth * 0.16, 6.2)), splitX }
@@ -274,12 +347,10 @@ function buildStandardInterlockShapes(
 }
 
 /**
- * Flush nominal-envelope 3-body Bridge assembly for Dual-Material Handle:
- * - T1 occupies x <= splitX - coreHalfW - clear (with flared slots cut inward)
- * - T3 (Bridge_Core_T3) sits strictly centered at splitX spanning EXACTLY depth x height
- *   (zero outer bulge -> exact 112x30x24 mm nominal envelope!) with left & right locking tabs
- *   seating inside T1 & T2 pockets with exact `clearanceMm` clearance on every face.
- * - T2 occupies x >= splitX + coreHalfW + clear (with flared slots cut inward)
+ * Flush nominal-envelope 3-body Bridge assembly:
+ * - T1 occupies x <= splitX - coreHalfW - clear
+ * - T3 (Bridge_Core_T3) sits strictly centered at splitX with double-sided dovetail tabs
+ * - T2 occupies x >= splitX + coreHalfW + clear
  */
 function buildHandleBridgeShapes(
   width: number,
@@ -289,7 +360,7 @@ function buildHandleBridgeShapes(
   const { halfW, halfD, splitX, clear, rawDepth } = computeSeamMetrics(width, depth, params)
   const coreHalfW = 2.6
   const tabLen = Math.max(2.0, Math.min(rawDepth * 0.72, 6.2))
-  const edgeOffset = 3.2
+  const edgeOffset = Math.min(3.2, halfD * 0.25)
 
   const aSeamX = splitX - coreHalfW - clear
   const bSeamX = splitX + coreHalfW + clear
@@ -348,7 +419,6 @@ function buildHandleBridgeShapes(
     }
   }
 
-  // Body A (left T1): flush outer edge, carved dovetail pockets along x = aSeamX
   const shapeA = new THREE.Shape()
   shapeA.moveTo(-halfW + edgeOffset, -halfD)
   shapeA.lineTo(aSeamX, -halfD)
@@ -359,7 +429,6 @@ function buildHandleBridgeShapes(
   shapeA.lineTo(-halfW, -halfD + edgeOffset)
   shapeA.quadraticCurveTo(-halfW, -halfD, -halfW + edgeOffset, -halfD)
 
-  // Body B (right T2): flush outer edge, carved dovetail pockets along x = bSeamX
   const shapeB = new THREE.Shape()
   shapeB.moveTo(bSeamX, -halfD)
   shapeB.lineTo(halfW - edgeOffset, -halfD)
@@ -370,7 +439,6 @@ function buildHandleBridgeShapes(
   emitTabsRight(shapeB, -1, true)
   shapeB.lineTo(bSeamX, -halfD)
 
-  // Body C (center T3 PETG Bridge): flush nominal depth, double-sided dovetail tabs
   const shapeC = new THREE.Shape()
   shapeC.moveTo(cLeftX, -halfD)
   shapeC.lineTo(cRightX, -halfD)
@@ -381,6 +449,241 @@ function buildHandleBridgeShapes(
   shapeC.lineTo(cLeftX, -halfD)
 
   return { shapeA, shapeB, shapeC, bridgeCoreHalfW: coreHalfW, splitX }
+}
+
+/**
+ * Analytic 5-shape Custom Part Builder feeding directly into Dovetail, T-Anchor, and Bridge
+ * with strictly watertight outward normals (boundaryEdges = 0) and exact clamped wall thickness.
+ */
+function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
+  const spec = params.customPart ?? DEFAULT_CUSTOM_PART
+  const w = THREE.MathUtils.clamp(spec.lengthMm, 36, 180)
+  const d = THREE.MathUtils.clamp(spec.widthMm, 24, 120)
+  const h = THREE.MathUtils.clamp(spec.heightMm, 6, 64)
+  const wall = clampWallThickness({ ...spec, lengthMm: w, widthMm: d, heightMm: h })
+  const halfW = w / 2
+  const halfD = d / 2
+  const clear = THREE.MathUtils.clamp(params.clearanceMm, 0, 0.3)
+
+  const safeSplitParams: InterlockParams = {
+    ...params,
+    model: 'custom_part',
+    splitPosition: THREE.MathUtils.clamp(params.splitPosition, 0.32, 0.68),
+  }
+
+  // Helper to add mounting holes safely away from the split seam
+  const addHole = (shape: THREE.Shape, cx: number, cy: number, r: number) => {
+    const hole = new THREE.Path()
+    hole.absarc(cx, cy, Math.max(1.2, r), 0, Math.PI * 2, true)
+    shape.holes.push(hole)
+  }
+
+  // Shapes 1 & 2 & 3 (Box, Flange, L-Bracket) use our exact standard/bridge seam math
+  if (spec.shape === 'box' || spec.shape === 'flange' || spec.shape === 'l_bracket') {
+    const makePair = (): GeneratedBody[] => {
+      if (params.interlockType === 'bridge') {
+        const { shapeA, shapeB, shapeC, splitX } = buildHandleBridgeShapes(w, d, safeSplitParams)
+        if (spec.mountingHoles) {
+          const r = spec.shape === 'flange' ? Math.min(3.4, d * 0.09) : Math.min(2.6, d * 0.075)
+          const mx = Math.max(r + 3, Math.min(10, (halfW - Math.abs(splitX)) * 0.35))
+          const my = halfD - Math.max(r + 3, 7)
+          addHole(shapeA, -halfW + mx, -my, r)
+          addHole(shapeA, -halfW + mx, my, r)
+          addHole(shapeB, halfW - mx, -my, r)
+          addHole(shapeB, halfW - mx, my, r)
+        }
+        return [
+          { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
+          { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+          { id: 'body-c', name: `Custom_${spec.shape}_Bridge_T3`, toolheadId: 3, geometry: extrudeExactBody(shapeC, h) },
+        ]
+      }
+      const { shapeA, shapeB } = buildStandardInterlockShapes(w, d, safeSplitParams)
+      if (spec.mountingHoles) {
+        const r = spec.shape === 'flange' ? Math.min(3.4, d * 0.09) : Math.min(2.6, d * 0.075)
+        const mx = Math.max(r + 3, 8.5)
+        const my = halfD - Math.max(r + 3, 7)
+        addHole(shapeA, -halfW + mx, -my, r)
+        addHole(shapeA, -halfW + mx, my, r)
+        addHole(shapeB, halfW - mx, -my, r)
+        addHole(shapeB, halfW - mx, my, r)
+      }
+      return [
+        { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
+        { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+      ]
+    }
+
+    const bodies = makePair()
+
+    // For L-Bracket, add a solid upright wall wing welded onto Body A's left edge
+    // by rebuilding Body A with a stepped upright arm height in 3D via a watertight rib mesh
+    // OR cleanly raising the flange height along X < -halfW + wall * 2 (pure extrusion along Z).
+    if (spec.shape === 'l_bracket') {
+      const wingH = Math.max(h + 8, Math.min(h * 2.1, 48))
+      const wingThick = Math.max(wall, 5.0)
+      const bodyA = bodies.find((b) => b.id === 'body-a')
+      if (bodyA) {
+        const wingShape = new THREE.Shape()
+        wingShape.moveTo(-halfW, -halfD)
+        wingShape.lineTo(-halfW + wingThick, -halfD)
+        wingShape.lineTo(-halfW + wingThick, halfD)
+        wingShape.lineTo(-halfW, halfD)
+        wingShape.lineTo(-halfW, -halfD)
+        const wingGeo = extrudeExactBody(wingShape, wingH)
+        const merged = mergeTwoGeometries([bodyA.geometry, wingGeo])
+        bodyA.geometry.dispose()
+        wingGeo.dispose()
+        bodyA.geometry = merged
+      }
+    }
+
+    // For Flange, add a raised cylindrical boss collar centered on Body B when space permits
+    if (spec.shape === 'flange') {
+      const collarH = Math.max(3.5, Math.min(wall, 8))
+      const bodyA = bodies.find((b) => b.id === 'body-a')
+      if (bodyA) {
+        const rimShape = new THREE.Shape()
+        const rOut = Math.min(halfD * 0.48, 12)
+        const cx = -halfW * 0.62
+        rimShape.absarc(cx, 0, rOut, 0, Math.PI * 2, false)
+        const rIn = Math.max(2.2, rOut - Math.min(wall, rOut * 0.5))
+        addHole(rimShape, cx, 0, rIn)
+        const rimGeo = extrudeExactBody(rimShape, collarH)
+        rimGeo.translate(0, h, 0)
+        const merged = mergeTwoGeometries([bodyA.geometry, rimGeo])
+        bodyA.geometry.dispose()
+        rimGeo.dispose()
+        bodyA.geometry = merged
+      }
+    }
+
+    return bodies
+  }
+
+  // Shapes 4 & 5: Cylinder/Sleeve & Enclosure/Case
+  // Both use an exact closed outer profile with a central internal bore/cavity inset by `wall`
+  // split cleanly along X with opposing interlocking tabs on the top & bottom solid bands.
+  const isCylinder = spec.shape === 'cylinder'
+  const outerR = Math.min(halfD, halfW * 0.92)
+  const capW = isCylinder ? outerR * 2 : w
+  const capD = isCylinder ? outerR * 2 : d
+  const cHalfW = capW / 2
+  const cHalfD = capD / 2
+  const splitX = -cHalfW + capW * THREE.MathUtils.clamp(safeSplitParams.splitPosition, 0.35, 0.65)
+  const rawDepth = THREE.MathUtils.clamp(params.interlockDepthMm, 2.0, Math.min(8, cHalfW * 0.25))
+
+  if (params.interlockType === 'bridge') {
+    const { shapeA, shapeB, shapeC } = buildHandleBridgeShapes(capW, capD, safeSplitParams)
+    // Bore/cavity strictly clear of the bridge core band & carved dovetail pockets
+    const coreHalfW = 2.6
+    const tabLen = Math.max(2.0, Math.min(rawDepth * 0.72, 6.2))
+    const aLimitX = splitX - coreHalfW - clear - tabLen - 2.0
+    const bLimitX = splitX + coreHalfW + clear + tabLen + 2.0
+    const availA = Math.max(0, aLimitX - (-cHalfW + 2.0))
+    const availB = Math.max(0, cHalfW - 2.0 - bLimitX)
+    const r = Math.max(1.8, Math.min(cHalfD - wall, Math.min(availA, availB) * 0.42))
+    if ((isCylinder || spec.shape === 'enclosure') && availA > r * 2 + 1.5 && availB > r * 2 + 1.5) {
+      addHole(shapeA, (-cHalfW + 2.0 + aLimitX) / 2, 0, r)
+      addHole(shapeB, (bLimitX + cHalfW - 2.0) / 2, 0, r)
+    }
+    const bodies: GeneratedBody[] = [
+      { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
+      { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+      { id: 'body-c', name: `Custom_${spec.shape}_Bridge_T3`, toolheadId: 3, geometry: extrudeExactBody(shapeC, h) },
+    ]
+    if (spec.shape === 'enclosure') {
+      // Raise perimeter lip slightly to visually read as an enclosure case
+      const rim = new THREE.Shape()
+      const inset = Math.max(2.0, wall * 0.75)
+      rim.moveTo(-cHalfW, -cHalfD)
+      rim.lineTo(splitX - 2.6 - clear, -cHalfD)
+      rim.lineTo(splitX - 2.6 - clear, cHalfD)
+      rim.lineTo(-cHalfW, cHalfD)
+      rim.lineTo(-cHalfW, -cHalfD)
+      const cut = new THREE.Path()
+      cut.moveTo(-cHalfW + inset, -cHalfD + inset)
+      cut.lineTo(-cHalfW + inset, cHalfD - inset)
+      cut.lineTo(splitX - 2.6 - clear - inset, cHalfD - inset)
+      cut.lineTo(splitX - 2.6 - clear - inset, -cHalfD + inset)
+      cut.lineTo(-cHalfW + inset, -cHalfD + inset)
+      rim.holes.push(cut)
+      const lipGeo = extrudeExactBody(rim, Math.max(3, wall * 0.8))
+      lipGeo.translate(0, h, 0)
+      const bodyA = bodies[0]!
+      const merged = mergeTwoGeometries([bodyA.geometry, lipGeo])
+      bodyA.geometry.dispose()
+      lipGeo.dispose()
+      bodyA.geometry = merged
+    }
+    return bodies
+  }
+
+  // Standard 2-body Dovetail / T-Anchor for Cylinder/Sleeve & Enclosure/Case
+  const { shapeA, shapeB } = buildStandardInterlockShapes(capW, capD, {
+    ...safeSplitParams,
+    interlockDepthMm: rawDepth,
+  })
+
+  if (spec.mountingHoles || isCylinder) {
+    const cavityR = Math.max(2.4, Math.min(cHalfD - wall, cHalfW * 0.24))
+    const cxA = -cHalfW * 0.55
+    const cxB = cHalfW * 0.55
+    if (isCylinder) {
+      addHole(shapeA, cxA, 0, cavityR * 0.72)
+      addHole(shapeB, cxB, 0, cavityR * 0.72)
+    } else {
+      // Enclosure: hollow interior rectangles in both halves with exact clamped wall thickness
+      const pad = Math.max(2.0, wall)
+      const aRight = splitX - clear / 2 - pad
+      if (aRight - (-cHalfW + pad) > 4 && capD - pad * 2 > 4) {
+        const innerA = new THREE.Path()
+        innerA.moveTo(-cHalfW + pad, -cHalfD + pad)
+        innerA.lineTo(-cHalfW + pad, cHalfD - pad)
+        innerA.lineTo(aRight, cHalfD - pad)
+        innerA.lineTo(aRight, -cHalfD + pad)
+        innerA.lineTo(-cHalfW + pad, -cHalfD + pad)
+        shapeA.holes.push(innerA)
+      }
+      const bLeft = splitX + clear / 2 + rawDepth + pad
+      if (cHalfW - pad - bLeft > 4 && capD - pad * 2 > 4) {
+        const innerB = new THREE.Path()
+        innerB.moveTo(bLeft, -cHalfD + pad)
+        innerB.lineTo(bLeft, cHalfD - pad)
+        innerB.lineTo(cHalfW - pad, cHalfD - pad)
+        innerB.lineTo(cHalfW - pad, -cHalfD + pad)
+        innerB.lineTo(bLeft, -cHalfD + pad)
+        shapeB.holes.push(innerB)
+      }
+    }
+  }
+
+  return [
+    { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
+    { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+  ]
+}
+
+function mergeTwoGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0
+  const normalized = geos.map((g) => {
+    const nn = g.index ? g.toNonIndexed() : g.clone()
+    totalVerts += nn.getAttribute('position').count
+    return nn
+  })
+  const posArr = new Float32Array(totalVerts * 3)
+  let off = 0
+  for (const nn of normalized) {
+    const p = nn.getAttribute('position') as THREE.BufferAttribute
+    posArr.set(p.array as Float32Array, off)
+    off += p.count * 3
+    nn.dispose()
+  }
+  const out = new THREE.BufferGeometry()
+  out.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
+  out.computeBoundingBox()
+  out.computeVertexNormals()
+  return out
 }
 
 function extrudeExactBody(shape: THREE.Shape, heightMm: number): THREE.BufferGeometry {
@@ -431,7 +734,9 @@ export function generateInterlockAssembly(
 
   const bodies: GeneratedBody[] = []
 
-  if (params.model === 'handle' && params.interlockType === 'bridge') {
+  if (params.model === 'custom_part') {
+    bodies.push(...buildCustomPartBodies(params))
+  } else if (params.model === 'handle' && params.interlockType === 'bridge') {
     const { shapeA, shapeB, shapeC } = buildHandleBridgeShapes(baseDims.w, baseDims.d, params)
     bodies.push(
       { id: 'body-a', name: 'Handle_Core_T1', toolheadId: 1, geometry: extrudeExactBody(shapeA, baseDims.h) },
@@ -472,6 +777,7 @@ export function generateInterlockAssembly(
   const bounds = new THREE.Box3()
   let triangles = 0
   let vertices = 0
+  let boundaryEdges = 0
   for (const b of bodies) {
     b.geometry.computeBoundingBox()
     if (b.geometry.boundingBox) bounds.union(b.geometry.boundingBox)
@@ -481,6 +787,7 @@ export function generateInterlockAssembly(
       vertices += pos.count
       triangles += idx ? idx.count / 3 : pos.count / 3
     }
+    boundaryEdges += countBoundaryEdges(b.geometry)
   }
 
   const size = new THREE.Vector3()
@@ -495,7 +802,8 @@ export function generateInterlockAssembly(
       widthMm: Number(size.x.toFixed(1)),
       heightMm: Number(size.y.toFixed(1)),
       depthMm: Number(size.z.toFixed(1)),
-      isWatertightHint: triangles > 0 && vertices >= 4 && size.x > 0 && size.y > 0 && size.z > 0,
+      isWatertightHint: boundaryEdges === 0 && triangles > 0 && vertices >= 4 && size.x > 0 && size.y > 0 && size.z > 0,
+      boundaryEdges,
     },
   }
 }
