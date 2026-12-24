@@ -452,8 +452,98 @@ function buildHandleBridgeShapes(
 }
 
 /**
- * Analytic 5-shape Custom Part Builder feeding directly into Dovetail, T-Anchor, and Bridge
- * with strictly watertight outward normals (boundaryEdges = 0) and exact clamped wall thickness.
+ * Builds a single continuous, zero-internal-seam L-Bracket upright arm joined cleanly
+ * to the left flat face `x = armRightX` of `baseGeo` (height `h`, depth `d`).
+ * Omits the shared `y ∈ [0, h]` interface on BOTH solids so slicers see ONE unbroken
+ * connected manifold shell with continuous infill across the corner.
+ */
+function buildUnifiedLBracketGeo(
+  baseGeo: THREE.BufferGeometry,
+  halfW: number,
+  armRightX: number,
+  halfD: number,
+  baseH: number,
+  wingH: number
+): THREE.BufferGeometry {
+  const nn = baseGeo.index ? baseGeo.toNonIndexed() : baseGeo.clone()
+  const srcPos = nn.getAttribute('position') as THREE.BufferAttribute
+  const tris: number[] = []
+
+  const eps = 1e-3
+  const pushTri = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number
+  ) => {
+    tris.push(ax, ay, az, bx, by, bz, cx, cy, cz)
+  }
+
+  // Keep every triangle of baseGeo EXCEPT the flat left wall at x == armRightX
+  const srcCount = srcPos.count / 3
+  for (let i = 0; i < srcCount; i++) {
+    const x0 = srcPos.getX(i * 3)
+    const x1 = srcPos.getX(i * 3 + 1)
+    const x2 = srcPos.getX(i * 3 + 2)
+    if (
+      Math.abs(x0 - armRightX) < eps &&
+      Math.abs(x1 - armRightX) < eps &&
+      Math.abs(x2 - armRightX) < eps
+    ) {
+      continue // Omit hidden shared interface
+    }
+    pushTri(
+      x0, srcPos.getY(i * 3), srcPos.getZ(i * 3),
+      x1, srcPos.getY(i * 3 + 1), srcPos.getZ(i * 3 + 1),
+      x2, srcPos.getY(i * 3 + 2), srcPos.getZ(i * 3 + 2)
+    )
+  }
+  nn.dispose()
+
+  const xL = -halfW
+  const xR = armRightX
+  const zF = halfD
+  const zB = -halfD
+  const y0 = 0
+  const y1 = baseH
+  const y2 = wingH
+
+  // Upright arm exterior faces (outward CCW winding), omitting the inner x=xR [y0..y1] seam
+  // Left wall (x = xL, normal -X): 2 bands so vertices at y=y1 match front/back walls (zero T-junctions!)
+  pushTri(xL, y0, zB, xL, y0, zF, xL, y1, zF)
+  pushTri(xL, y0, zB, xL, y1, zF, xL, y1, zB)
+  pushTri(xL, y1, zB, xL, y1, zF, xL, y2, zF)
+  pushTri(xL, y1, zB, xL, y2, zF, xL, y2, zB)
+  // Upper right wall (x = xR, y in [y1..y2], normal +X)
+  pushTri(xR, y1, zF, xR, y1, zB, xR, y2, zB)
+  pushTri(xR, y1, zF, xR, y2, zB, xR, y2, zF)
+  // Top face (y = y2, normal +Y)
+  pushTri(xL, y2, zF, xR, y2, zF, xR, y2, zB)
+  pushTri(xL, y2, zF, xR, y2, zB, xL, y2, zB)
+  // Bottom face (y = y0, normal -Y)
+  pushTri(xL, y0, zB, xR, y0, zB, xR, y0, zF)
+  pushTri(xL, y0, zB, xR, y0, zF, xL, y0, zF)
+  // Front wall (z = zF, normal +Z): lower + upper bands so edge at y=y1 matches baseGeo cleanly
+  pushTri(xL, y0, zF, xR, y0, zF, xR, y1, zF)
+  pushTri(xL, y0, zF, xR, y1, zF, xL, y1, zF)
+  pushTri(xL, y1, zF, xR, y1, zF, xR, y2, zF)
+  pushTri(xL, y1, zF, xR, y2, zF, xL, y2, zF)
+  // Back wall (z = zB, normal -Z): lower + upper bands
+  pushTri(xR, y0, zB, xL, y0, zB, xL, y1, zB)
+  pushTri(xR, y0, zB, xL, y1, zB, xR, y1, zB)
+  pushTri(xR, y1, zB, xL, y1, zB, xL, y2, zB)
+  pushTri(xR, y1, zB, xL, y2, zB, xR, y2, zB)
+
+  const out = new THREE.BufferGeometry()
+  out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tris), 3))
+  out.computeBoundingBox()
+  out.computeVertexNormals()
+  return out
+}
+
+/**
+ * Analytic 5-shape Custom Part Builder feeding directly into Dovetail, T-Anchor, and Bridge.
+ * Every shape is a SINGLE continuous, zero-internal-coplanar-seam manifold solid
+ * (100% synchronous and WASM-free; boundaryEdges = 0).
  */
 function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
   const spec = params.customPart ?? DEFAULT_CUSTOM_PART
@@ -471,37 +561,138 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
     splitPosition: THREE.MathUtils.clamp(params.splitPosition, 0.32, 0.68),
   }
 
-  // Helper to add mounting holes safely away from the split seam
   const addHole = (shape: THREE.Shape, cx: number, cy: number, r: number) => {
     const hole = new THREE.Path()
     hole.absarc(cx, cy, Math.max(1.2, r), 0, Math.PI * 2, true)
     shape.holes.push(hole)
   }
 
-  // Shapes 1 & 2 & 3 (Box, Flange, L-Bracket) use our exact standard/bridge seam math
-  if (spec.shape === 'box' || spec.shape === 'flange' || spec.shape === 'l_bracket') {
-    const makePair = (): GeneratedBody[] => {
+  // L-Bracket: build Body A's base shifted right of armRightX with flat left wall x = armRightX,
+  // then stitch the upright arm cleanly as a SINGLE unbroken manifold solid (zero internal seam!).
+  if (spec.shape === 'l_bracket') {
+    const wingThick = Math.max(wall, 5.0)
+    const wingH = Math.max(h + 8, Math.min(h * 2.1, 48))
+    const armRightX = -halfW + wingThick
+    const baseW = w - wingThick
+
+    const makeBaseWithArm = (): GeneratedBody[] => {
+      const localParams: InterlockParams = {
+        ...safeSplitParams,
+        splitPosition: THREE.MathUtils.clamp(
+          ((-halfW + w * safeSplitParams.splitPosition) - armRightX) / Math.max(12, baseW),
+          0.3,
+          0.72
+        ),
+      }
+      const xShift = wingThick / 2
+
       if (params.interlockType === 'bridge') {
-        const { shapeA, shapeB, shapeC, splitX } = buildHandleBridgeShapes(w, d, safeSplitParams)
-        if (spec.mountingHoles) {
-          const r = spec.shape === 'flange' ? Math.min(3.4, d * 0.09) : Math.min(2.6, d * 0.075)
-          const mx = Math.max(r + 3, Math.min(10, (halfW - Math.abs(splitX)) * 0.35))
-          const my = halfD - Math.max(r + 3, 7)
-          addHole(shapeA, -halfW + mx, -my, r)
-          addHole(shapeA, -halfW + mx, my, r)
-          addHole(shapeB, halfW - mx, -my, r)
-          addHole(shapeB, halfW - mx, my, r)
+        const { shapeA, shapeB, shapeC } = buildHandleBridgeShapes(baseW, d, localParams)
+        const baseHalfW = baseW / 2
+        const coreHalfW = 2.6
+        const splitX = -baseHalfW + baseW * THREE.MathUtils.clamp(localParams.splitPosition, 0.3, 0.72)
+        const aSeamX = splitX - coreHalfW - clear
+        // Keep strictly the right-side interlock seam pts (exclude left rounded corner)
+        const pts = shapeA.getPoints(16)
+        const firstSeam = pts.findIndex((p) => p.x >= aSeamX - 0.01 && Math.abs(p.y + halfD) < 0.05)
+        const lastSeam = (() => {
+          for (let i = pts.length - 1; i >= 0; i--) {
+            const p = pts[i]
+            if (p && p.x >= aSeamX - 0.01 && Math.abs(p.y - halfD) < 0.05) return i
+          }
+          return -1
+        })()
+        const flatBaseA = new THREE.Shape()
+        flatBaseA.moveTo(-baseHalfW, -halfD)
+        if (firstSeam >= 0 && lastSeam > firstSeam) {
+          for (let i = firstSeam; i <= lastSeam; i++) {
+            const p = pts[i]
+            if (p) flatBaseA.lineTo(p.x, p.y)
+          }
+        } else {
+          flatBaseA.lineTo(aSeamX, -halfD)
+          flatBaseA.lineTo(aSeamX, halfD)
         }
+        flatBaseA.lineTo(-baseHalfW, halfD)
+        flatBaseA.lineTo(-baseHalfW, -halfD)
+        if (spec.mountingHoles) {
+          const r = Math.min(2.6, d * 0.075)
+          addHole(shapeB, baseHalfW - Math.max(r + 3, 8.5), -(halfD - Math.max(r + 3, 7)), r)
+          addHole(shapeB, baseHalfW - Math.max(r + 3, 8.5), halfD - Math.max(r + 3, 7), r)
+        }
+        const baseGeoA = extrudeExactBody(flatBaseA, h)
+        baseGeoA.translate(xShift, 0, 0)
+        const unifiedA = buildUnifiedLBracketGeo(baseGeoA, halfW, armRightX, halfD, h, wingH)
+        baseGeoA.dispose()
+
+        const geoB = extrudeExactBody(shapeB, h)
+        geoB.translate(xShift, 0, 0)
+        const geoC = extrudeExactBody(shapeC, h)
+        geoC.translate(xShift, 0, 0)
         return [
-          { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
-          { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
-          { id: 'body-c', name: `Custom_${spec.shape}_Bridge_T3`, toolheadId: 3, geometry: extrudeExactBody(shapeC, h) },
+          { id: 'body-a', name: 'Custom_l_bracket_T1', toolheadId: 1, geometry: unifiedA },
+          { id: 'body-b', name: 'Custom_l_bracket_T2', toolheadId: 2, geometry: geoB },
+          { id: 'body-c', name: 'Custom_l_bracket_Bridge_T3', toolheadId: 3, geometry: geoC },
         ]
       }
-      const { shapeA, shapeB } = buildStandardInterlockShapes(w, d, safeSplitParams)
+
+      const { shapeA, shapeB } = buildStandardInterlockShapes(baseW, d, localParams)
+      const baseHalfW = baseW / 2
+      const splitX = -baseHalfW + baseW * THREE.MathUtils.clamp(localParams.splitPosition, 0.3, 0.72)
+      const splitA = splitX - clear / 2
+      const pts = shapeA.getPoints(16)
+      const firstSeam = pts.findIndex((p) => p.x >= splitA - 0.01 && Math.abs(p.y + halfD) < 0.05)
+      const lastSeam = (() => {
+        for (let i = pts.length - 1; i >= 0; i--) {
+          const p = pts[i]
+          if (p && p.x >= splitA - 0.01 && Math.abs(p.y - halfD) < 0.05) return i
+        }
+        return -1
+      })()
+      const flatBaseA = new THREE.Shape()
+      flatBaseA.moveTo(-baseHalfW, -halfD)
+      if (firstSeam >= 0 && lastSeam > firstSeam) {
+        for (let i = firstSeam; i <= lastSeam; i++) {
+          const p = pts[i]
+          if (p) flatBaseA.lineTo(p.x, p.y)
+        }
+      } else {
+        flatBaseA.lineTo(splitA, -halfD)
+        flatBaseA.lineTo(splitA, halfD)
+      }
+      flatBaseA.lineTo(-baseHalfW, halfD)
+      flatBaseA.lineTo(-baseHalfW, -halfD)
+
       if (spec.mountingHoles) {
-        const r = spec.shape === 'flange' ? Math.min(3.4, d * 0.09) : Math.min(2.6, d * 0.075)
-        const mx = Math.max(r + 3, 8.5)
+        const r = Math.min(2.6, d * 0.075)
+        const my = halfD - Math.max(r + 3, 7)
+        addHole(shapeB, baseHalfW - Math.max(r + 3, 8.5), -my, r)
+        addHole(shapeB, baseHalfW - Math.max(r + 3, 8.5), my, r)
+      }
+
+      const baseGeoA = extrudeExactBody(flatBaseA, h)
+      baseGeoA.translate(xShift, 0, 0)
+      const unifiedA = buildUnifiedLBracketGeo(baseGeoA, halfW, armRightX, halfD, h, wingH)
+      baseGeoA.dispose()
+
+      const geoB = extrudeExactBody(shapeB, h)
+      geoB.translate(xShift, 0, 0)
+      return [
+        { id: 'body-a', name: 'Custom_l_bracket_T1', toolheadId: 1, geometry: unifiedA },
+        { id: 'body-b', name: 'Custom_l_bracket_T2', toolheadId: 2, geometry: geoB },
+      ]
+    }
+
+    return makeBaseWithArm()
+  }
+
+  // Box & Flange: single continuous extruded manifold solids (zero coplanar glued rings!)
+  if (spec.shape === 'box' || spec.shape === 'flange') {
+    if (params.interlockType === 'bridge') {
+      const { shapeA, shapeB, shapeC, splitX } = buildHandleBridgeShapes(w, d, safeSplitParams)
+      if (spec.mountingHoles) {
+        const r = spec.shape === 'flange' ? Math.min(3.8, d * 0.095) : Math.min(2.6, d * 0.075)
+        const mx = Math.max(r + 3, Math.min(10, (halfW - Math.abs(splitX)) * 0.35))
         const my = halfD - Math.max(r + 3, 7)
         addHole(shapeA, -halfW + mx, -my, r)
         addHole(shapeA, -halfW + mx, my, r)
@@ -511,59 +702,27 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
       return [
         { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
         { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+        { id: 'body-c', name: `Custom_${spec.shape}_Bridge_T3`, toolheadId: 3, geometry: extrudeExactBody(shapeC, h) },
       ]
     }
 
-    const bodies = makePair()
-
-    // For L-Bracket, add a solid upright wall wing welded onto Body A's left edge
-    // by rebuilding Body A with a stepped upright arm height in 3D via a watertight rib mesh
-    // OR cleanly raising the flange height along X < -halfW + wall * 2 (pure extrusion along Z).
-    if (spec.shape === 'l_bracket') {
-      const wingH = Math.max(h + 8, Math.min(h * 2.1, 48))
-      const wingThick = Math.max(wall, 5.0)
-      const bodyA = bodies.find((b) => b.id === 'body-a')
-      if (bodyA) {
-        const wingShape = new THREE.Shape()
-        wingShape.moveTo(-halfW, -halfD)
-        wingShape.lineTo(-halfW + wingThick, -halfD)
-        wingShape.lineTo(-halfW + wingThick, halfD)
-        wingShape.lineTo(-halfW, halfD)
-        wingShape.lineTo(-halfW, -halfD)
-        const wingGeo = extrudeExactBody(wingShape, wingH)
-        const merged = mergeTwoGeometries([bodyA.geometry, wingGeo])
-        bodyA.geometry.dispose()
-        wingGeo.dispose()
-        bodyA.geometry = merged
-      }
+    const { shapeA, shapeB } = buildStandardInterlockShapes(w, d, safeSplitParams)
+    if (spec.mountingHoles) {
+      const r = spec.shape === 'flange' ? Math.min(3.8, d * 0.095) : Math.min(2.6, d * 0.075)
+      const mx = Math.max(r + 3, 8.5)
+      const my = halfD - Math.max(r + 3, 7)
+      addHole(shapeA, -halfW + mx, -my, r)
+      addHole(shapeA, -halfW + mx, my, r)
+      addHole(shapeB, halfW - mx, -my, r)
+      addHole(shapeB, halfW - mx, my, r)
     }
-
-    // For Flange, add a raised cylindrical boss collar centered on Body B when space permits
-    if (spec.shape === 'flange') {
-      const collarH = Math.max(3.5, Math.min(wall, 8))
-      const bodyA = bodies.find((b) => b.id === 'body-a')
-      if (bodyA) {
-        const rimShape = new THREE.Shape()
-        const rOut = Math.min(halfD * 0.48, 12)
-        const cx = -halfW * 0.62
-        rimShape.absarc(cx, 0, rOut, 0, Math.PI * 2, false)
-        const rIn = Math.max(2.2, rOut - Math.min(wall, rOut * 0.5))
-        addHole(rimShape, cx, 0, rIn)
-        const rimGeo = extrudeExactBody(rimShape, collarH)
-        rimGeo.translate(0, h, 0)
-        const merged = mergeTwoGeometries([bodyA.geometry, rimGeo])
-        bodyA.geometry.dispose()
-        rimGeo.dispose()
-        bodyA.geometry = merged
-      }
-    }
-
-    return bodies
+    return [
+      { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
+      { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
+    ]
   }
 
-  // Shapes 4 & 5: Cylinder/Sleeve & Enclosure/Case
-  // Both use an exact closed outer profile with a central internal bore/cavity inset by `wall`
-  // split cleanly along X with opposing interlocking tabs on the top & bottom solid bands.
+  // Cylinder/Sleeve & Enclosure/Case: single continuous hollow manifold solids (zero coplanar lip!)
   const isCylinder = spec.shape === 'cylinder'
   const outerR = Math.min(halfD, halfW * 0.92)
   const capW = isCylinder ? outerR * 2 : w
@@ -575,7 +734,6 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
 
   if (params.interlockType === 'bridge') {
     const { shapeA, shapeB, shapeC } = buildHandleBridgeShapes(capW, capD, safeSplitParams)
-    // Bore/cavity strictly clear of the bridge core band & carved dovetail pockets
     const coreHalfW = 2.6
     const tabLen = Math.max(2.0, Math.min(rawDepth * 0.72, 6.2))
     const aLimitX = splitX - coreHalfW - clear - tabLen - 2.0
@@ -587,39 +745,13 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
       addHole(shapeA, (-cHalfW + 2.0 + aLimitX) / 2, 0, r)
       addHole(shapeB, (bLimitX + cHalfW - 2.0) / 2, 0, r)
     }
-    const bodies: GeneratedBody[] = [
+    return [
       { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
       { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
       { id: 'body-c', name: `Custom_${spec.shape}_Bridge_T3`, toolheadId: 3, geometry: extrudeExactBody(shapeC, h) },
     ]
-    if (spec.shape === 'enclosure') {
-      // Raise perimeter lip slightly to visually read as an enclosure case
-      const rim = new THREE.Shape()
-      const inset = Math.max(2.0, wall * 0.75)
-      rim.moveTo(-cHalfW, -cHalfD)
-      rim.lineTo(splitX - 2.6 - clear, -cHalfD)
-      rim.lineTo(splitX - 2.6 - clear, cHalfD)
-      rim.lineTo(-cHalfW, cHalfD)
-      rim.lineTo(-cHalfW, -cHalfD)
-      const cut = new THREE.Path()
-      cut.moveTo(-cHalfW + inset, -cHalfD + inset)
-      cut.lineTo(-cHalfW + inset, cHalfD - inset)
-      cut.lineTo(splitX - 2.6 - clear - inset, cHalfD - inset)
-      cut.lineTo(splitX - 2.6 - clear - inset, -cHalfD + inset)
-      cut.lineTo(-cHalfW + inset, -cHalfD + inset)
-      rim.holes.push(cut)
-      const lipGeo = extrudeExactBody(rim, Math.max(3, wall * 0.8))
-      lipGeo.translate(0, h, 0)
-      const bodyA = bodies[0]!
-      const merged = mergeTwoGeometries([bodyA.geometry, lipGeo])
-      bodyA.geometry.dispose()
-      lipGeo.dispose()
-      bodyA.geometry = merged
-    }
-    return bodies
   }
 
-  // Standard 2-body Dovetail / T-Anchor for Cylinder/Sleeve & Enclosure/Case
   const { shapeA, shapeB } = buildStandardInterlockShapes(capW, capD, {
     ...safeSplitParams,
     interlockDepthMm: rawDepth,
@@ -633,7 +765,6 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
       addHole(shapeA, cxA, 0, cavityR * 0.72)
       addHole(shapeB, cxB, 0, cavityR * 0.72)
     } else {
-      // Enclosure: hollow interior rectangles in both halves with exact clamped wall thickness
       const pad = Math.max(2.0, wall)
       const aRight = splitX - clear / 2 - pad
       if (aRight - (-cHalfW + pad) > 4 && capD - pad * 2 > 4) {
@@ -662,28 +793,6 @@ function buildCustomPartBodies(params: InterlockParams): GeneratedBody[] {
     { id: 'body-a', name: `Custom_${spec.shape}_T1`, toolheadId: 1, geometry: extrudeExactBody(shapeA, h) },
     { id: 'body-b', name: `Custom_${spec.shape}_T2`, toolheadId: 2, geometry: extrudeExactBody(shapeB, h) },
   ]
-}
-
-function mergeTwoGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
-  let totalVerts = 0
-  const normalized = geos.map((g) => {
-    const nn = g.index ? g.toNonIndexed() : g.clone()
-    totalVerts += nn.getAttribute('position').count
-    return nn
-  })
-  const posArr = new Float32Array(totalVerts * 3)
-  let off = 0
-  for (const nn of normalized) {
-    const p = nn.getAttribute('position') as THREE.BufferAttribute
-    posArr.set(p.array as Float32Array, off)
-    off += p.count * 3
-    nn.dispose()
-  }
-  const out = new THREE.BufferGeometry()
-  out.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
-  out.computeBoundingBox()
-  out.computeVertexNormals()
-  return out
 }
 
 function extrudeExactBody(shape: THREE.Shape, heightMm: number): THREE.BufferGeometry {

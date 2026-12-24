@@ -7,6 +7,7 @@ import {
   disposeAssembly,
   generateInterlockAssembly,
   type CustomShapeId,
+  type SplitAxis,
 } from '../engine/geometry'
 import { splitStlWithManifoldCsg } from '../engine/csgManifold'
 
@@ -33,9 +34,8 @@ function computeSignedVolume(geo: THREE.BufferGeometry): number {
   return sum
 }
 
-function makeBinaryBoxStl(sx: number, sy: number, sz: number): ArrayBuffer {
-  const box = new THREE.BoxGeometry(sx, sy, sz)
-  const nn = box.toNonIndexed()
+function geometryToBinaryStl(rawGeo: THREE.BufferGeometry): ArrayBuffer {
+  const nn = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo.clone()
   const pos = nn.getAttribute('position') as THREE.BufferAttribute
   const triCount = pos.count / 3
   const buf = new ArrayBuffer(84 + triCount * 50)
@@ -43,7 +43,6 @@ function makeBinaryBoxStl(sx: number, sy: number, sz: number): ArrayBuffer {
   dv.setUint32(80, triCount, true)
   let off = 84
   for (let i = 0; i < triCount; i++) {
-    // normal (0,0,0) ignored by parser
     off += 12
     for (let v = 0; v < 3; v++) {
       const idx = i * 3 + v
@@ -55,11 +54,10 @@ function makeBinaryBoxStl(sx: number, sy: number, sz: number): ArrayBuffer {
     off += 2
   }
   nn.dispose()
-  box.dispose()
   return buf
 }
 
-describe('U1 Interlock Studio v4 — Custom Part Builder & Manifold CSG', () => {
+describe('U1 Interlock Studio v4.1 — Single-Shell Custom Parts & 768-Tri Curved STL Stress Test', () => {
   it('clamps wallThicknessMm strictly below min(L, W, H) / 2', () => {
     const wall = clampWallThickness({
       shape: 'enclosure',
@@ -73,7 +71,7 @@ describe('U1 Interlock Studio v4 — Custom Part Builder & Manifold CSG', () => 
     expect(wall).toBeGreaterThanOrEqual(1.5)
   })
 
-  it('generates watertight positive-volume bodies across all 5 Custom Part shapes and 3 interlock types', () => {
+  it('generates watertight positive-volume single-shell bodies across all 5 Custom Part shapes and 3 interlock types', () => {
     const shapes: CustomShapeId[] = ['box', 'cylinder', 'l_bracket', 'flange', 'enclosure']
     const types = ['dovetail', 'mushroom', 'bridge'] as const
 
@@ -99,7 +97,7 @@ describe('U1 Interlock Studio v4 — Custom Part Builder & Manifold CSG', () => 
           expect(asm.stats.boundaryEdges, `${shape}/${interlockType}`).toBe(0)
           expect(asm.stats.isWatertightHint, `${shape}/${interlockType}`).toBe(true)
           for (const b of asm.bodies) {
-            expect(countBoundaryEdges(b.geometry)).toBe(0)
+            expect(countBoundaryEdges(b.geometry), `${shape}/${interlockType}/${b.id}`).toBe(0)
             expect(Math.abs(computeSignedVolume(b.geometry))).toBeGreaterThan(20)
           }
         } finally {
@@ -109,35 +107,49 @@ describe('U1 Interlock Studio v4 — Custom Part Builder & Manifold CSG', () => 
     }
   })
 
-  it('splits a real synthetic binary STL with manifold-3d WASM CSG (Dovetail + Bridge) with 0 boundary edges', async () => {
-    const stl = makeBinaryBoxStl(80, 36, 18)
+  it('splits a real 768-triangle curved Torus STL across ALL 3 axes (X/Y/Z) x ALL 3 modes (9 combos) with 0 boundary edges', async () => {
+    const torus = new THREE.TorusGeometry(28, 10, 16, 24) // 16 * 24 * 2 = 768 triangles
+    const stl = geometryToBinaryStl(torus)
+    torus.dispose()
 
-    for (const interlockType of ['dovetail', 'bridge'] as const) {
-      const res = await splitStlWithManifoldCsg(stl, {
-        model: 'custom_stl',
-        interlockType,
-        splitAxis: 'X',
-        splitPosition: 0.5,
-        interlockCount: 3,
-        interlockDepthMm: 5.5,
-        clearanceMm: 0.1,
-      })
+    const axes: SplitAxis[] = ['X', 'Y', 'Z']
+    const types = ['dovetail', 'mushroom', 'bridge'] as const
 
-      expect(res.usedCsg).toBe(true)
-      if (!res.usedCsg) continue
+    let combos = 0
+    for (const splitAxis of axes) {
+      for (const interlockType of types) {
+        const res = await splitStlWithManifoldCsg(stl, {
+          model: 'custom_stl',
+          interlockType,
+          splitAxis,
+          splitPosition: 0.5,
+          interlockCount: 3,
+          interlockDepthMm: 5.5,
+          clearanceMm: 0.1,
+        })
 
-      try {
-        expect(res.assembly.bodies.length).toBe(interlockType === 'bridge' ? 3 : 2)
-        expect(res.assembly.stats.boundaryEdges).toBe(0)
-        expect(res.assembly.stats.isWatertightHint).toBe(true)
-        for (const b of res.assembly.bodies) {
-          expect(countBoundaryEdges(b.geometry)).toBe(0)
-          expect(Math.abs(computeSignedVolume(b.geometry))).toBeGreaterThan(100)
+        expect(res.usedCsg, `${splitAxis}/${interlockType}`).toBe(true)
+        if (!res.usedCsg) continue
+
+        try {
+          expect(res.sourceTriangles).toBeGreaterThanOrEqual(500)
+          expect(res.assembly.bodies.length).toBe(interlockType === 'bridge' ? 3 : 2)
+          expect(res.assembly.stats.boundaryEdges, `${splitAxis}/${interlockType}`).toBe(0)
+          expect(res.assembly.stats.isWatertightHint, `${splitAxis}/${interlockType}`).toBe(true)
+          for (const b of res.assembly.bodies) {
+            expect(countBoundaryEdges(b.geometry), `${splitAxis}/${interlockType}/${b.id}`).toBe(0)
+            expect(Math.abs(computeSignedVolume(b.geometry))).toBeGreaterThan(100)
+            const pos = b.geometry.getAttribute('position')
+            expect(pos.count / 3).toBeGreaterThan(12)
+          }
+          combos++
+        } finally {
+          disposeAssembly(res.assembly)
         }
-      } finally {
-        disposeAssembly(res.assembly)
       }
     }
+
+    expect(combos).toBe(9)
   })
 
   it('falls back cleanly when given a broken/non-manifold STL buffer', async () => {
